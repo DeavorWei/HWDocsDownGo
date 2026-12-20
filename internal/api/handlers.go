@@ -84,24 +84,29 @@ func NewServerHandler(
 	// 监听爬虫结束事件并广播
 	crawlerEngine.SetOnFinished(func(success bool, msg string) {
 		logger.Info("爬虫引擎任务完成", zap.Bool("success", success), zap.String("msg", msg))
-		isBlocked := strings.Contains(msg, "安全拦截") || strings.Contains(msg, "WSF") || strings.Contains(msg, "熔断")
 		h.hub.Broadcast(map[string]interface{}{
 			"type": "CRAWLER_FINISHED",
 			"data": gin.H{
-				"isBusy":    false,
-				"success":   success,
-				"msg":       msg,
-				"isBlocked": isBlocked,
+				"isBusy":  false,
+				"success": success,
+				"msg":     msg,
 			},
 		})
-		if isBlocked {
-			h.hub.Broadcast(map[string]interface{}{
-				"type": "CRAWLER_WSF_BLOCKED",
-				"data": gin.H{
-					"reason": msg,
-				},
-			})
-		}
+	})
+
+	// 监听 WSF 安全拦截暂停事件并广播（任务挂起等待用户点击继续，不发送 FINISHED）
+	crawlerEngine.SetOnBlocked(func(reason string) {
+		logger.Warn("爬虫引擎因网关安全拦截暂停，等待用户继续", zap.String("reason", reason))
+		st := crawlerEngine.GetStatus()
+		h.hub.Broadcast(map[string]interface{}{
+			"type": "CRAWLER_WSF_BLOCKED",
+			"data": gin.H{
+				"reason":          reason,
+				"paused":          true,
+				"pendingProducts": st.PendingProducts,
+				"remainingLines":  st.RemainingLines,
+			},
+		})
 	})
 
 	// 订阅实时日志并推送到 WebSocket
@@ -327,22 +332,7 @@ func (h *ServerHandler) TriggerLocalScan(c *gin.Context) {
 	success(c, res)
 }
 
-// StartCrawl 启动在线爬虫（支持全量、大类、产品线、产品系列或单个型号）
-func (h *ServerHandler) StartCrawl(c *gin.Context) {
-	var req struct {
-		CategoryID string `json:"categoryId"`
-		LineID     string `json:"lineId"`
-		Series     string `json:"series"`
-		ProductID  string `json:"productId"`
-	}
-	c.ShouldBindJSON(&req)
-	logger.Info("API 接收到启动爬虫请求",
-		zap.String("categoryId", req.CategoryID),
-		zap.String("lineId", req.LineID),
-		zap.String("series", req.Series),
-		zap.String("productId", req.ProductID),
-	)
-
+func (h *ServerHandler) crawlerCallbacks() (func(string), func(int, int, string)) {
 	onLog := func(msg string) {
 		h.hub.Broadcast(map[string]interface{}{
 			"type": "CRAWLER_LOG",
@@ -360,6 +350,26 @@ func (h *ServerHandler) StartCrawl(c *gin.Context) {
 			},
 		})
 	}
+	return onLog, onProgress
+}
+
+// StartCrawl 启动在线爬虫（支持全量、大类、产品线、产品系列或单个型号）
+func (h *ServerHandler) StartCrawl(c *gin.Context) {
+	var req struct {
+		CategoryID string `json:"categoryId"`
+		LineID     string `json:"lineId"`
+		Series     string `json:"series"`
+		ProductID  string `json:"productId"`
+	}
+	c.ShouldBindJSON(&req)
+	logger.Info("API 接收到启动爬虫请求",
+		zap.String("categoryId", req.CategoryID),
+		zap.String("lineId", req.LineID),
+		zap.String("series", req.Series),
+		zap.String("productId", req.ProductID),
+	)
+
+	onLog, onProgress := h.crawlerCallbacks()
 
 	if req.CategoryID != "" || req.LineID != "" || req.Series != "" || req.ProductID != "" {
 		err := h.crawlerEngine.StartScopedCrawl(req.CategoryID, req.LineID, req.Series, req.ProductID, onLog, onProgress)
@@ -388,11 +398,21 @@ func (h *ServerHandler) StopCrawl(c *gin.Context) {
 	success(c, "已发送停止爬虫指令")
 }
 
+// ContinueCrawl 从 WSF 拦截暂停的断点继续爬取
+func (h *ServerHandler) ContinueCrawl(c *gin.Context) {
+	logger.Info("API 接收到断点继续爬取请求")
+	onLog, onProgress := h.crawlerCallbacks()
+	if err := h.crawlerEngine.Continue(onLog, onProgress); err != nil {
+		logger.Warn("API 继续爬取失败", zap.Error(err))
+		fail(c, 400, err.Error())
+		return
+	}
+	success(c, "已从当前断点继续爬取")
+}
+
 // GetCrawlStatus 获取爬虫运行状态
 func (h *ServerHandler) GetCrawlStatus(c *gin.Context) {
-	success(c, gin.H{
-		"isBusy": h.crawlerEngine.IsBusy(),
-	})
+	success(c, h.crawlerEngine.GetStatus())
 }
 
 // GetStatistics 获取统计

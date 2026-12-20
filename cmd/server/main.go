@@ -150,8 +150,8 @@ func main() {
 		logger.Warn("HTTP 服务关闭超时", zap.Error(err))
 	}
 
-	// 10.2 停止爬虫任务
-	crawlerEngine.Stop()
+	// 10.2 停止爬虫任务（保留暂停断点，便于下次启动继续）
+	crawlerEngine.StopForShutdown()
 
 	// 10.3 终止所有下载任务并落盘
 	downManager.StopAll()

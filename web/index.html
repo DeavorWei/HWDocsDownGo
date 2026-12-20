@@ -1076,7 +1076,15 @@
                   </button>
 
                   <button
-                    v-if="crawlerRunning"
+                    v-if="crawlerBlocked"
+                    @click="continueCrawler"
+                    class="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm font-semibold flex items-center shadow-md shadow-emerald-600/30 transition"
+                  >
+                    <i class="fa-solid fa-play mr-2"></i>
+                    继续爬取
+                  </button>
+                  <button
+                    v-if="crawlerRunning || crawlerBlocked"
                     @click="stopCrawler"
                     class="px-5 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-semibold flex items-center shadow-md shadow-red-600/30"
                   >
@@ -1238,7 +1246,7 @@
                     <i
                       :class="crawlerBlocked ? 'fa-solid fa-shield-halved text-rose-600 text-sm animate-pulse' : 'fa-solid fa-spinner fa-spin text-blue-600'"
                     ></i>
-                    <span class="truncate font-semibold">{{ crawlerBlocked ? (crawlerBlockedMsg || '🚨 安全网关拦截已熔断：请更新有效 Cookie') : crawlerProgress.item }}</span>
+                    <span class="truncate font-semibold">{{ crawlerBlocked ? (crawlerBlockedMsg || '🚨 华为网关 WSF 拦截：任务已暂停，请录入 Cookie 后点击【继续爬取】') : crawlerProgress.item }}</span>
                   </div>
                   <div class="flex items-center space-x-2 flex-shrink-0">
                     <button
@@ -1248,6 +1256,14 @@
                     >
                       <i class="fa-solid fa-key text-[10px]"></i>
                       <span>录入 Cookie</span>
+                    </button>
+                    <button
+                      v-if="crawlerBlocked"
+                      @click="continueCrawler"
+                      class="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-bold transition cursor-pointer shadow-xs flex items-center space-x-1"
+                    >
+                      <i class="fa-solid fa-play text-[10px]"></i>
+                      <span>继续爬取</span>
                     </button>
                     <span v-if="crawlerProgress.total > 0" class="font-mono font-semibold"
                       >{{ crawlerProgress.current }} / {{ crawlerProgress.total }}</span
@@ -1853,7 +1869,7 @@
             <p>1. 使用 Chrome 或 Edge 打开并登录 <a href="https://support.huawei.com/enterprise/zh/" target="_blank" class="text-blue-600 underline font-medium">华为企业支持官网</a>（登录您的账号）；</p>
             <p>2. 按 <kbd class="px-1 py-0.5 bg-white border border-slate-300 rounded font-mono text-[10px]">F12</kbd> 打开开发者工具，切换到 <strong>Network (网络)</strong> 标签；</p>
             <p>3. 刷新页面或点击任意产品，在请求的 <strong>Request Headers</strong> 中找到并复制整段 <code>Cookie</code>；</p>
-            <p>4. 将复制的内容粘贴到下方文本框中，点击【保存并应用】后重新发起下载/爬取即可。</p>
+            <p>4. 将复制的内容粘贴到下方文本框中，点击【保存并应用】后，下载任务可直接重试；暂停的爬取任务请点击页面上的【继续爬取】按钮从断点继续。</p>
           </div>
 
           <div class="space-y-2 mb-5">
@@ -2610,8 +2626,6 @@
 
           // ---------------- 爬虫中心 ----------------
           const startFullCrawl = async () => {
-            crawlerBlocked.value = false;
-            crawlerBlockedMsg.value = "";
             try {
               const res = await fetch("/api/crawl/start", {
                 method: "POST",
@@ -2619,6 +2633,8 @@
                 body: JSON.stringify({}),
               }).then((r) => r.json());
               if (res.code === 0) {
+                crawlerBlocked.value = false;
+                crawlerBlockedMsg.value = "";
                 crawlerRunning.value = true;
                 showToast("已启动华为官网全量深度文档爬取！");
               } else {
@@ -2664,8 +2680,6 @@
 
           const startScopedCrawl = async () => {
             if (!canStartScopedCrawl.value) return;
-            crawlerBlocked.value = false;
-            crawlerBlockedMsg.value = "";
             try {
               const res = await fetch("/api/crawl/start", {
                 method: "POST",
@@ -2678,6 +2692,8 @@
                 }),
               }).then((r) => r.json());
               if (res.code === 0) {
+                crawlerBlocked.value = false;
+                crawlerBlockedMsg.value = "";
                 crawlerRunning.value = true;
                 showToast(`已启动 ${crawlerTargetDesc.value} 定向爬取任务！`);
               } else {
@@ -2692,9 +2708,30 @@
             try {
               await fetch("/api/crawl/stop", { method: "POST" });
               crawlerRunning.value = false;
+              crawlerBlocked.value = false;
+              crawlerBlockedMsg.value = "";
               showToast("已发送停止爬虫指令");
             } catch (e) {
               console.error(e);
+            }
+          };
+
+          const continueCrawler = async () => {
+            try {
+              const res = await fetch("/api/crawl/continue", {
+                method: "POST",
+              }).then((r) => r.json());
+              if (res.code === 0) {
+                crawlerBlocked.value = false;
+                crawlerBlockedMsg.value = "";
+                crawlerRunning.value = true;
+                showCookieModal.value = false;
+                showToast("已从当前断点继续爬取！");
+              } else {
+                showToast(res.message || "继续爬取失败", "error");
+              }
+            } catch (e) {
+              showToast("继续爬取失败: " + e.message, "error");
             }
           };
 
@@ -2781,10 +2818,14 @@
               if (res.code === 0) {
                 configForm.value.customCookie = tempCookieInput.value;
                 config.value.customCookie = tempCookieInput.value;
-                showToast("Cookie 已成功保存并应用！");
                 showCookieModal.value = false;
-                crawlerBlocked.value = false;
-                crawlerBlockedMsg.value = "";
+                if (crawlerBlocked.value) {
+                  crawlerBlockedMsg.value = "Cookie 已保存，请点击【继续爬取】按钮从当前断点继续爬取";
+                  showToast("Cookie 已成功保存！请点击【继续爬取】继续任务");
+                } else {
+                  crawlerBlockedMsg.value = "";
+                  showToast("Cookie 已成功保存并应用！");
+                }
               } else {
                 showToast(res.message, "error");
               }
@@ -2883,21 +2924,26 @@
                   crawlerProgress.value = msg.data;
                   if (msg.data.item && (msg.data.item.includes("安全拦截") || msg.data.item.includes("WSF"))) {
                     crawlerBlocked.value = true;
-                    crawlerBlockedMsg.value = msg.data.item;
+                    if (!crawlerBlockedMsg.value) {
+                      crawlerBlockedMsg.value = msg.data.item;
+                    }
                   }
                 } else if (msg.type === "CRAWLER_WSF_BLOCKED") {
                   crawlerBlocked.value = true;
-                  crawlerBlockedMsg.value = (msg.data && msg.data.reason) ? msg.data.reason : "检测到华为网关 WSF 安全拦截，请填入有效 Cookie";
+                  crawlerRunning.value = true;
+                  crawlerBlockedMsg.value = (msg.data && msg.data.reason) ? msg.data.reason : "🚨 华为网关 WSF 拦截：任务已暂停，请录入 Cookie 后点击【继续爬取】";
                   openCookieModal();
                 } else if (msg.type === "CRAWLER_FINISHED") {
                   crawlerRunning.value = false;
                   const isBlocked = msg.data && msg.data.isBlocked;
                   if (isBlocked) {
                     crawlerBlocked.value = true;
+                    crawlerRunning.value = true;
                     crawlerBlockedMsg.value = (msg.data && msg.data.msg) ? msg.data.msg : "爬虫已熔断：华为安全网关拦截 (WSF Check Error)";
                     openCookieModal();
                   } else {
                     crawlerBlocked.value = false;
+                    crawlerBlockedMsg.value = "";
                     crawlerProgress.value = { current: 0, total: 0, item: "" };
                   }
                   fetchStats();
@@ -3071,6 +3117,17 @@
               );
               if (res.code === 0 && res.data) {
                 crawlerRunning.value = res.data.isBusy;
+                if (res.data.paused) {
+                  crawlerBlocked.value = true;
+                  if (!crawlerBlockedMsg.value) {
+                    crawlerBlockedMsg.value =
+                      res.data.blockedReason ||
+                      "🚨 华为网关 WSF 拦截：任务已暂停，请录入 Cookie 后点击【继续爬取】";
+                  }
+                } else if (!res.data.isBusy && crawlerBlocked.value) {
+                  crawlerBlocked.value = false;
+                  crawlerBlockedMsg.value = "";
+                }
               }
             } catch (e) {}
           };
@@ -3165,6 +3222,7 @@
             startFullCrawl,
             startScopedCrawl,
             stopCrawler,
+            continueCrawler,
             saveSettings,
             openLocalFolder,
             showCookieModal,

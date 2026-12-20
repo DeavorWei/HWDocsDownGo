@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -14,15 +15,71 @@ import (
 	"hwdocsdown/internal/store"
 )
 
+const (
+	checkpointSettingKey = "crawl_checkpoint"
+	wsfPausedReason      = "华为网关 WSF Check 校验拦截，任务已暂停并保存断点，请录入 Cookie 后点击【继续爬取】"
+)
+
+type CrawlScope struct {
+	CategoryID string `json:"categoryId,omitempty"`
+	LineID     string `json:"lineId,omitempty"`
+	Series     string `json:"series,omitempty"`
+	ProductID  string `json:"productId,omitempty"`
+}
+
+func (s CrawlScope) isEmpty() bool {
+	return s.CategoryID == "" && s.LineID == "" && s.Series == "" && s.ProductID == ""
+}
+
+// CrawlCheckpoint 爬虫中断时的断点快照，支持落盘并在重启后继续
+type CrawlCheckpoint struct {
+	Scope              CrawlScope          `json:"scope"`
+	RestartScope       bool                `json:"restartScope,omitempty"`
+	PendingProducts    []store.Product     `json:"pendingProducts,omitempty"`
+	CurrentLineName    string              `json:"currentLineName,omitempty"`
+	CurrentLineCat     string              `json:"currentLineCat,omitempty"`
+	LineDone           int                 `json:"lineDone,omitempty"`
+	LineTotal          int                 `json:"lineTotal,omitempty"`
+	RemainingLines     []store.ProductLine `json:"remainingLines,omitempty"`
+	RemainingLineStart int                 `json:"remainingLineStart,omitempty"`
+	TotalLines         int                 `json:"totalLines,omitempty"`
+	AccumProducts      int                 `json:"accumProducts,omitempty"`
+	AccumDocs          int                 `json:"accumDocs,omitempty"`
+	Reason             string              `json:"reason,omitempty"`
+	SavedAt            time.Time           `json:"savedAt,omitempty"`
+}
+
+// CrawlEngineStatus 爬虫引擎运行状态（供前端刷新页面后恢复暂停/继续界面）
+type CrawlEngineStatus struct {
+	IsBusy          bool   `json:"isBusy"`
+	Paused          bool   `json:"paused"`
+	Blocked         bool   `json:"blocked"`
+	BlockedReason   string `json:"blockedReason,omitempty"`
+	CanContinue     bool   `json:"canContinue"`
+	PendingProducts int    `json:"pendingProducts"`
+	RemainingLines  int    `json:"remainingLines"`
+}
+
+type engineState int
+
+const (
+	stateIdle engineState = iota
+	stateRunning
+	statePausedBlocked
+)
+
 type CrawlerEngine struct {
 	catCrawler *CategoryCrawler
 	docCrawler *DocCrawler
 	repo       *store.Repository
-	isBusy     bool
+	state      engineState
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	checkpoint *CrawlCheckpoint
 	onFinished func(success bool, msg string)
+	onBlocked  func(reason string)
 	limiter    *AdaptiveRateLimiter
+	shutdown   bool
 }
 
 func NewCrawlerEngine(catCrawler *CategoryCrawler, docCrawler *DocCrawler, repo *store.Repository) *CrawlerEngine {
@@ -36,12 +93,36 @@ func NewCrawlerEngine(catCrawler *CategoryCrawler, docCrawler *DocCrawler, repo 
 	if limiter == nil {
 		limiter = NewAdaptiveRateLimiter(8)
 	}
-	return &CrawlerEngine{
+	e := &CrawlerEngine{
 		catCrawler: catCrawler,
 		docCrawler: docCrawler,
 		repo:       repo,
 		limiter:    limiter,
 	}
+	e.loadPersistedCheckpoint()
+	return e
+}
+
+func (e *CrawlerEngine) loadPersistedCheckpoint() {
+	if e.repo == nil {
+		return
+	}
+	raw := e.repo.GetSetting(checkpointSettingKey, "")
+	if raw == "" {
+		return
+	}
+	var cp CrawlCheckpoint
+	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
+		logger.Warn("解析持久化爬虫断点失败，已忽略该断点", zap.Error(err))
+		_ = e.repo.SetSetting(checkpointSettingKey, "")
+		return
+	}
+	e.checkpoint = &cp
+	e.state = statePausedBlocked
+	logger.Info("检测到上次未完成的爬取断点，已进入暂停待继续状态",
+		zap.Int("pendingProducts", len(cp.PendingProducts)),
+		zap.Int("remainingLines", len(cp.RemainingLines)),
+	)
 }
 
 func (e *CrawlerEngine) SetOnFinished(fn func(bool, string)) {
@@ -50,18 +131,75 @@ func (e *CrawlerEngine) SetOnFinished(fn func(bool, string)) {
 	e.onFinished = fn
 }
 
+func (e *CrawlerEngine) SetOnBlocked(fn func(string)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onBlocked = fn
+}
+
 func (e *CrawlerEngine) IsBusy() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.isBusy
+	return e.state != stateIdle
+}
+
+func (e *CrawlerEngine) GetStatus() CrawlEngineStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := CrawlEngineStatus{
+		IsBusy: e.state != stateIdle,
+	}
+	if e.state == statePausedBlocked && e.checkpoint != nil {
+		st.Paused = true
+		st.Blocked = true
+		st.BlockedReason = e.checkpoint.Reason
+		if st.BlockedReason == "" {
+			st.BlockedReason = wsfPausedReason
+		}
+		st.CanContinue = true
+		st.PendingProducts = len(e.checkpoint.PendingProducts)
+		st.RemainingLines = len(e.checkpoint.RemainingLines)
+	}
+	return st
 }
 
 func (e *CrawlerEngine) Stop() {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.cancelFunc != nil {
-		logger.Info("接收到停止爬虫引擎指令，正在取消上下文...")
-		e.cancelFunc()
+	switch e.state {
+	case stateRunning:
+		cancel := e.cancelFunc
+		e.mu.Unlock()
+		if cancel != nil {
+			logger.Info("接收到停止爬虫引擎指令，正在取消上下文...")
+			cancel()
+		}
+		return
+	case statePausedBlocked:
+		e.state = stateIdle
+		e.cancelFunc = nil
+		e.clearCheckpointLocked()
+		e.mu.Unlock()
+		logger.Info("已清空暂停的爬取断点并停止任务")
+		e.notifyFinished(false, "任务已停止")
+		return
+	default:
+		e.mu.Unlock()
+	}
+}
+
+// StopForShutdown 优雅停机时取消运行中的任务但保留已持久化的暂停断点，便于程序重启后继续
+func (e *CrawlerEngine) StopForShutdown() {
+	e.mu.Lock()
+	e.shutdown = true
+	cancel := e.cancelFunc
+	if e.state == statePausedBlocked {
+		e.state = stateIdle
+		e.cancelFunc = nil
+	}
+	e.mu.Unlock()
+	if cancel != nil {
+		logger.Info("系统停机：正在取消爬虫上下文并保留暂停断点...")
+		cancel()
 	}
 }
 
@@ -74,6 +212,687 @@ func (e *CrawlerEngine) notifyFinished(success bool, msg string) {
 	}
 }
 
+func (e *CrawlerEngine) notifyBlocked(reason string) {
+	e.mu.Lock()
+	fn := e.onBlocked
+	e.mu.Unlock()
+	if fn != nil {
+		fn(reason)
+	}
+}
+
+func (e *CrawlerEngine) saveCheckpointLocked(cp *CrawlCheckpoint) {
+	if cp == nil {
+		return
+	}
+	cp.SavedAt = time.Now()
+	e.checkpoint = cp
+	if e.repo != nil {
+		if data, err := json.Marshal(cp); err == nil {
+			_ = e.repo.SetSetting(checkpointSettingKey, string(data))
+		} else {
+			logger.Warn("序列化爬虫断点失败", zap.Error(err))
+		}
+	}
+}
+
+func (e *CrawlerEngine) clearCheckpointLocked() {
+	e.checkpoint = nil
+	if e.repo != nil {
+		_ = e.repo.SetSetting(checkpointSettingKey, "")
+	}
+}
+
+func cloneCheckpoint(cp *CrawlCheckpoint) *CrawlCheckpoint {
+	if cp == nil {
+		return nil
+	}
+	c := *cp
+	c.PendingProducts = append([]store.Product(nil), cp.PendingProducts...)
+	c.RemainingLines = append([]store.ProductLine(nil), cp.RemainingLines...)
+	return &c
+}
+
+func (e *CrawlerEngine) resetLimiterFromConfig() {
+	cfg := config.GetConfig()
+	threads := 1
+	if cfg.CrawlerThreads > 0 {
+		threads = cfg.CrawlerThreads
+	}
+	e.limiter.Reset(threads)
+}
+
+type crawlOutcomeKind int
+
+const (
+	outcomeContinue crawlOutcomeKind = iota
+	outcomeFinished
+	outcomeStopped
+	outcomeFailed
+	outcomeBlocked
+)
+
+type crawlOutcome struct {
+	kind       crawlOutcomeKind
+	message    string
+	checkpoint *CrawlCheckpoint
+}
+
+func finishedOutcome(msg string) crawlOutcome {
+	return crawlOutcome{kind: outcomeFinished, message: msg}
+}
+
+func failedOutcome(msg string) crawlOutcome {
+	return crawlOutcome{kind: outcomeFailed, message: msg}
+}
+
+func stoppedOutcome() crawlOutcome {
+	return crawlOutcome{kind: outcomeStopped, message: "任务已停止"}
+}
+
+func blockedOutcome(cp *CrawlCheckpoint, reason string) crawlOutcome {
+	return crawlOutcome{kind: outcomeBlocked, message: reason, checkpoint: cp}
+}
+
+func sendPauseNotice(send func(string, ...interface{})) {
+	if send != nil {
+		send("⏸️ 爬取任务已暂停并保存当前断点，请在录入有效 Cookie 后点击页面上的【继续爬取】按钮恢复。")
+	}
+}
+
+func (e *CrawlerEngine) completeRun(outcome crawlOutcome) {
+	switch outcome.kind {
+	case outcomeBlocked:
+		reason := outcome.message
+		if reason == "" {
+			reason = wsfPausedReason
+		}
+		if outcome.checkpoint != nil && outcome.checkpoint.Reason == "" {
+			outcome.checkpoint.Reason = reason
+		}
+		e.mu.Lock()
+		if e.state != stateRunning {
+			e.mu.Unlock()
+			return
+		}
+		if outcome.checkpoint != nil {
+			e.saveCheckpointLocked(outcome.checkpoint)
+		}
+		e.state = statePausedBlocked
+		e.cancelFunc = nil
+		st := CrawlEngineStatus{}
+		if e.checkpoint != nil {
+			st.PendingProducts = len(e.checkpoint.PendingProducts)
+			st.RemainingLines = len(e.checkpoint.RemainingLines)
+		}
+		e.mu.Unlock()
+		logger.Warn("爬虫任务因网关安全拦截已暂停，等待用户继续",
+			zap.String("reason", reason),
+			zap.Int("pendingProducts", st.PendingProducts),
+			zap.Int("remainingLines", st.RemainingLines),
+		)
+		e.notifyBlocked(reason)
+	case outcomeFinished, outcomeStopped, outcomeFailed:
+		e.mu.Lock()
+		if e.state == stateRunning {
+			e.state = stateIdle
+		}
+		e.cancelFunc = nil
+		shutdown := e.shutdown
+		if !shutdown {
+			e.clearCheckpointLocked()
+		}
+		e.mu.Unlock()
+		if !shutdown {
+			e.notifyFinished(outcome.kind == outcomeFinished, outcome.message)
+		}
+	}
+}
+
+func (e *CrawlerEngine) executeScope(
+	ctx context.Context,
+	scope CrawlScope,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) crawlOutcome {
+	switch {
+	case scope.ProductID != "":
+		return e.executeSingleProduct(ctx, scope, send, onProgress)
+	case scope.Series != "" && scope.LineID != "":
+		return e.executeSeriesCrawl(ctx, scope, send, onProgress)
+	case scope.LineID != "":
+		return e.executeLineCrawl(ctx, scope, send, onProgress)
+	case scope.CategoryID != "":
+		return e.executeCategoryCrawl(ctx, scope, send, onProgress)
+	default:
+		return e.executeFullCrawl(ctx, scope, send, onProgress)
+	}
+}
+
+func (e *CrawlerEngine) singleProductBlockedOutcome(scope CrawlScope, prod store.Product, lineName string, send func(string, ...interface{})) crawlOutcome {
+	logger.Warn("[爬虫-1] 网关 WSF 安全校验拦截，任务暂停并保存断点",
+		zap.Int("workerId", 1),
+		zap.String("product", prod.Name),
+	)
+	send("🚨 [爬虫-1]【安全拦截与自动熔断】检测到华为网关 WSF Check 校验拦截！请在系统设置中填入 Cookie。")
+	sendPauseNotice(send)
+	cp := &CrawlCheckpoint{
+		Scope:           scope,
+		RestartScope:    true,
+		CurrentLineName: lineName,
+		Reason:          wsfPausedReason,
+	}
+	return blockedOutcome(cp, wsfPausedReason)
+}
+
+func (e *CrawlerEngine) executeSingleProduct(
+	ctx context.Context,
+	scope CrawlScope,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) crawlOutcome {
+	productID := scope.ProductID
+	var prod store.Product
+	lineName := ""
+	if found, err := e.repo.GetProductByID(productID); err == nil && found != nil {
+		prod = *found
+		lineName = found.ProductLineID
+	} else {
+		prod = store.Product{ID: productID, Name: productID}
+	}
+
+	workerCtx := WithWorkerContext(ctx, 1)
+	logger.Info("[爬虫-1] 定向抓取单个型号", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.String("productId", productID))
+	send("🚀 [爬虫-1] 启动指定产品型号 [%s] 定向爬取...", prod.Name)
+	if onProgress != nil {
+		onProgress(1, 1, fmt.Sprintf("型号: %s ([爬虫-1])", prod.Name))
+	}
+
+	if _, _, subErr := e.catCrawler.FetchSubModelsAndVersionsWithContext(workerCtx, prod.ID); subErr != nil {
+		if ctx.Err() != nil {
+			send("🛑 爬虫任务已被用户手动停止")
+			return stoppedOutcome()
+		}
+		if IsWsfCheckError(subErr) {
+			return e.singleProductBlockedOutcome(scope, prod, lineName, send)
+		}
+		logger.Warn("[爬虫-1] 获取子型号与版本失败", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.Error(subErr))
+	}
+
+	docs, err := e.docCrawler.FetchDocsByProductWithContext(workerCtx, prod, lineName, "")
+	if err != nil {
+		if ctx.Err() != nil {
+			send("🛑 爬虫任务已被用户手动停止")
+			return stoppedOutcome()
+		}
+		if IsWsfCheckError(err) {
+			return e.singleProductBlockedOutcome(scope, prod, lineName, send)
+		}
+		logger.Error("[爬虫-1] 抓取型号文档异常", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.Error(err))
+		send("⚠️ [爬虫-1] 抓取型号 [%s] 文档异常: %v", prod.Name, err)
+		return failedOutcome("抓取文档异常")
+	}
+
+	logger.Info("[爬虫-1] 型号定向爬取完成", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.Int("docCount", len(docs)))
+	send("🎉 [爬虫-1] 产品型号 [%s] 爬取完成！共入库 %d 篇产品文档", prod.Name, len(docs))
+	return finishedOutcome("产品型号爬取完成")
+}
+
+func (e *CrawlerEngine) executeSeriesCrawl(
+	ctx context.Context,
+	scope CrawlScope,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) crawlOutcome {
+	line, _ := e.repo.GetProductLineByID(scope.LineID)
+	lineName := scope.LineID
+	linePID := scope.LineID
+	if line != nil {
+		lineName = line.Name
+		if line.ProID != "" {
+			linePID = line.ProID
+		}
+	}
+
+	logger.Info("定向抓取产品系列", zap.String("lineName", lineName), zap.String("series", scope.Series))
+	send("🚀 启动产品系列 [%s > %s] 定向深度爬取 (并发线程数: %d)...", lineName, scope.Series, e.limiter.GetLimit())
+
+	allProds, _ := e.repo.GetProductsByProductLineIDAndSeries(scope.LineID, scope.Series)
+	if len(allProds) == 0 {
+		if _, err := e.catCrawler.FetchProductsByLineWithContext(ctx, scope.LineID, linePID); err != nil {
+			if ctx.Err() != nil {
+				send("🛑 爬虫任务已被用户手动停止")
+				return stoppedOutcome()
+			}
+			if IsWsfCheckError(err) {
+				sendPauseNotice(send)
+				cp := &CrawlCheckpoint{
+					Scope:           scope,
+					RestartScope:    true,
+					CurrentLineName: lineName,
+					Reason:          wsfPausedReason,
+				}
+				return blockedOutcome(cp, wsfPausedReason)
+			}
+		}
+		allProds, _ = e.repo.GetProductsByProductLineIDAndSeries(scope.LineID, scope.Series)
+	}
+	if ctx.Err() != nil {
+		send("🛑 爬虫任务已被用户手动停止")
+		return stoppedOutcome()
+	}
+
+	if len(allProds) == 0 {
+		send("⚠️ 未在系列 [%s] 下找到有效产品型号", scope.Series)
+		return failedOutcome("未找到该系列下的型号")
+	}
+
+	send("✅ 该系列下共发现 %d 个产品型号，启动并发抓取文档...", len(allProds))
+	res := e.crawlProductsConcurrent(ctx, allProds, lineName, "", 0, len(allProds), send, onProgress)
+	if ctx.Err() != nil {
+		send("🛑 爬虫任务已被用户手动停止")
+		return stoppedOutcome()
+	}
+	if res.blocked {
+		sendPauseNotice(send)
+		completed := len(allProds) - len(res.remaining)
+		cp := &CrawlCheckpoint{
+			Scope:           scope,
+			PendingProducts: append([]store.Product(nil), res.remaining...),
+			CurrentLineName: lineName,
+			CurrentLineCat:  "",
+			LineDone:        completed,
+			LineTotal:       len(allProds),
+			AccumProducts:   completed,
+			AccumDocs:       res.docsCount,
+			Reason:          wsfPausedReason,
+		}
+		return blockedOutcome(cp, wsfPausedReason)
+	}
+
+	send("🎉 产品系列 [%s > %s] 爬取完成！共收录 %d 个型号，%d 篇产品文档", lineName, scope.Series, len(allProds), res.docsCount)
+	return finishedOutcome("产品系列爬取完成")
+}
+
+func (e *CrawlerEngine) executeLineCrawl(
+	ctx context.Context,
+	scope CrawlScope,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) crawlOutcome {
+	line, _ := e.repo.GetProductLineByID(scope.LineID)
+	lineName := scope.LineID
+	linePID := scope.LineID
+	if line != nil {
+		lineName = line.Name
+		if line.ProID != "" {
+			linePID = line.ProID
+		}
+	}
+
+	logger.Info("定向抓取产品线", zap.String("lineName", lineName), zap.String("lineId", scope.LineID))
+	send("🚀 启动指定产品线 [%s] 快速深度爬取 (并发线程数: %d)...", lineName, e.limiter.GetLimit())
+	prods, err := e.catCrawler.FetchProductsByLineWithContext(ctx, scope.LineID, linePID)
+	if err != nil {
+		if ctx.Err() != nil {
+			send("🛑 爬虫任务已被用户手动停止")
+			return stoppedOutcome()
+		}
+		if IsWsfCheckError(err) {
+			sendPauseNotice(send)
+			cp := &CrawlCheckpoint{
+				Scope:           scope,
+				RestartScope:    true,
+				CurrentLineName: lineName,
+				Reason:          wsfPausedReason,
+			}
+			return blockedOutcome(cp, wsfPausedReason)
+		}
+		logger.Error("获取产品型号列表失败", zap.String("lineName", lineName), zap.Error(err))
+		send("❌ 获取产品型号列表失败: %v", err)
+		return failedOutcome("获取型号列表失败")
+	}
+	send("✅ 成功发现 %d 个产品型号，启动并发抓取型号版本与文档...", len(prods))
+
+	res := e.crawlProductsConcurrent(ctx, prods, lineName, "", 0, len(prods), send, onProgress)
+	if ctx.Err() != nil {
+		send("🛑 爬虫任务已被用户手动停止")
+		return stoppedOutcome()
+	}
+	if res.blocked {
+		sendPauseNotice(send)
+		completed := len(prods) - len(res.remaining)
+		cp := &CrawlCheckpoint{
+			Scope:           scope,
+			PendingProducts: append([]store.Product(nil), res.remaining...),
+			CurrentLineName: lineName,
+			CurrentLineCat:  "",
+			LineDone:        completed,
+			LineTotal:       len(prods),
+			AccumProducts:   completed,
+			AccumDocs:       res.docsCount,
+			Reason:          wsfPausedReason,
+		}
+		return blockedOutcome(cp, wsfPausedReason)
+	}
+
+	send("🎉 产品线 [%s] 爬取完成！共收录 %d 个型号，%d 篇产品文档", lineName, len(prods), res.docsCount)
+	return finishedOutcome("产品线爬取完成")
+}
+
+type lineLoopResult struct {
+	checkpoint    *CrawlCheckpoint
+	accumProducts int
+	accumDocs     int
+}
+
+// runLines 顺序遍历产品线并并发爬取各产品线下的型号文档，支持在任意位置被 WSF 拦截时精准记录断点
+func (e *CrawlerEngine) runLines(
+	ctx context.Context,
+	lines []store.ProductLine,
+	startIndex, totalLines int,
+	scope CrawlScope,
+	lineCatName func(store.ProductLine) string,
+	accumProducts, accumDocs int,
+	verboseProductLine bool,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) (crawlOutcome, lineLoopResult) {
+	result := lineLoopResult{accumProducts: accumProducts, accumDocs: accumDocs}
+	for j, line := range lines {
+		if ctx.Err() != nil {
+			send("🛑 爬虫任务已被用户手动停止")
+			return stoppedOutcome(), result
+		}
+		lineIdx := startIndex + j
+		if onProgress != nil {
+			onProgress(lineIdx+1, totalLines, fmt.Sprintf("产品线: %s", line.Name))
+		}
+		send("   [%d/%d] 正在分析产品线: %s (PID: %s)...", lineIdx+1, totalLines, line.Name, line.ProID)
+		prods, err := e.catCrawler.FetchProductsByLineWithContext(ctx, line.ID, line.ProID)
+		if err != nil {
+			if ctx.Err() != nil {
+				send("🛑 爬虫任务已被用户手动停止")
+				return stoppedOutcome(), result
+			}
+			if IsWsfCheckError(err) {
+				logger.Warn("抓取产品线型号树触发网关 WSF 拦截，任务暂停并保存断点",
+					zap.String("lineName", line.Name),
+					zap.String("lineId", line.ID),
+				)
+				sendPauseNotice(send)
+				cp := &CrawlCheckpoint{
+					Scope:              scope,
+					RemainingLines:     append([]store.ProductLine(nil), lines[j:]...),
+					RemainingLineStart: lineIdx,
+					TotalLines:         totalLines,
+					AccumProducts:      result.accumProducts,
+					AccumDocs:          result.accumDocs,
+					Reason:             wsfPausedReason,
+				}
+				return blockedOutcome(cp, wsfPausedReason), result
+			}
+			send("   ⚠️ 产品线 [%s] 获取型号异常: %v", line.Name, err)
+			continue
+		}
+		if verboseProductLine {
+			send("   └─ 成功收录 %d 个产品型号，启动 %d 线程并发解析文档...", len(prods), e.limiter.GetLimit())
+		}
+
+		catName := lineCatName(line)
+		res := e.crawlProductsConcurrent(ctx, prods, line.Name, catName, 0, len(prods), send, onProgress)
+		if ctx.Err() != nil {
+			send("🛑 爬虫任务已被用户手动停止")
+			return stoppedOutcome(), result
+		}
+		result.accumDocs += res.docsCount
+		completedInBatch := len(prods) - len(res.remaining)
+		if res.blocked {
+			result.accumProducts += completedInBatch
+			sendPauseNotice(send)
+			cp := &CrawlCheckpoint{
+				Scope:              scope,
+				PendingProducts:    append([]store.Product(nil), res.remaining...),
+				CurrentLineName:    line.Name,
+				CurrentLineCat:     catName,
+				LineDone:           completedInBatch,
+				LineTotal:          len(prods),
+				RemainingLines:     append([]store.ProductLine(nil), lines[j+1:]...),
+				RemainingLineStart: lineIdx + 1,
+				TotalLines:         totalLines,
+				AccumProducts:      result.accumProducts,
+				AccumDocs:          result.accumDocs,
+				Reason:             wsfPausedReason,
+			}
+			return blockedOutcome(cp, wsfPausedReason), result
+		}
+		result.accumProducts += len(prods)
+	}
+	return crawlOutcome{kind: outcomeContinue}, result
+}
+
+func (e *CrawlerEngine) executeCategoryCrawl(
+	ctx context.Context,
+	scope CrawlScope,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) crawlOutcome {
+	cat, _ := e.repo.GetCategoryByID(scope.CategoryID)
+	catName := scope.CategoryID
+	if cat != nil && cat.Name != "" {
+		catName = cat.Name
+	}
+
+	logger.Info("定向抓取产品大类", zap.String("catName", catName), zap.String("categoryId", scope.CategoryID))
+	send("🚀 启动产品大类 [%s] 全量深度爬取 (并发线程数: %d)...", catName, e.limiter.GetLimit())
+
+	lines, _ := e.repo.GetProductLinesByCategoryID(scope.CategoryID)
+	if len(lines) == 0 {
+		if _, err := e.catCrawler.FetchCategories(); err != nil {
+			if ctx.Err() != nil {
+				send("🛑 爬虫任务已被用户手动停止")
+				return stoppedOutcome()
+			}
+			if IsWsfCheckError(err) {
+				sendPauseNotice(send)
+				cp := &CrawlCheckpoint{
+					Scope:           scope,
+					RestartScope:    true,
+					CurrentLineName: catName,
+					Reason:          wsfPausedReason,
+				}
+				return blockedOutcome(cp, wsfPausedReason)
+			}
+		}
+		lines, _ = e.repo.GetProductLinesByCategoryID(scope.CategoryID)
+	}
+
+	send("✅ 该大类下共发现 %d 条二级产品线", len(lines))
+	outcome, result := e.runLines(
+		ctx, lines, 0, len(lines), scope,
+		func(store.ProductLine) string { return catName },
+		0, 0, false, send, onProgress,
+	)
+	if outcome.kind != outcomeContinue {
+		return outcome
+	}
+
+	send("🎉 产品大类 [%s] 爬取完成！共处理 %d 条产品线，%d 个型号，%d 篇产品文档",
+		catName, len(lines), result.accumProducts, result.accumDocs)
+	return finishedOutcome("大类爬取完成")
+}
+
+func (e *CrawlerEngine) executeFullCrawl(
+	ctx context.Context,
+	scope CrawlScope,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) crawlOutcome {
+	send("🚀 启动华为官网全量深度文档爬取任务 (初始并发线程数: %d)...", e.limiter.GetLimit())
+	startTime := time.Now()
+
+	send("【步骤 1/3】正在连接华为官网，抓取全部产品大类与产品线列表...")
+	categories, err := e.catCrawler.FetchCategories()
+	if err != nil {
+		if ctx.Err() != nil {
+			send("🛑 爬虫任务已被用户手动停止")
+			return stoppedOutcome()
+		}
+		if IsWsfCheckError(err) {
+			sendPauseNotice(send)
+			cp := &CrawlCheckpoint{
+				Scope:        scope,
+				RestartScope: true,
+				Reason:       wsfPausedReason,
+			}
+			return blockedOutcome(cp, wsfPausedReason)
+		}
+		send("❌ 获取产品分类失败: %v", err)
+		return failedOutcome("获取分类失败")
+	}
+	send("✅ 成功获取并入库 %d 个产品大类", len(categories))
+
+	var allLines []store.ProductLine
+	for _, cat := range categories {
+		lines, _ := e.repo.GetProductLinesByCategoryID(cat.ID)
+		allLines = append(allLines, lines...)
+	}
+	totalLines := len(allLines)
+	send("✅ 共找到 %d 条二级产品线", totalLines)
+	send("【步骤 2/3】开始遍历所有产品线，抓取各产品线下的型号树与系列列表...")
+
+	outcome, result := e.runLines(
+		ctx, allLines, 0, totalLines, scope,
+		func(line store.ProductLine) string { return line.CategoryID },
+		0, 0, true, send, onProgress,
+	)
+	if outcome.kind != outcomeContinue {
+		return outcome
+	}
+
+	elapsed := time.Since(startTime).Round(time.Second)
+	logger.Info("全量爬取任务完成",
+		zap.Duration("elapsed", elapsed),
+		zap.Int("lines", totalLines),
+		zap.Int("products", result.accumProducts),
+		zap.Int("docs", result.accumDocs),
+	)
+	send("🎉 全量爬取任务完成！耗时: %v", elapsed)
+	send("📊 统计报告: 产品线 = %d 条, 产品型号 = %d 个, 成功入库文档 = %d 篇",
+		totalLines, result.accumProducts, result.accumDocs)
+	return finishedOutcome("全量爬取完成")
+}
+
+func (e *CrawlerEngine) executeCheckpoint(
+	ctx context.Context,
+	cp *CrawlCheckpoint,
+	send func(string, ...interface{}),
+	onProgress func(current, total int, currentItem string),
+) crawlOutcome {
+	if cp.RestartScope || (len(cp.PendingProducts) == 0 && len(cp.RemainingLines) == 0) {
+		send("🔄 正在从断点恢复爬取（重新执行被拦截的爬取范围）...")
+		return e.executeScope(ctx, cp.Scope, send, onProgress)
+	}
+
+	accumProducts := cp.AccumProducts
+	accumDocs := cp.AccumDocs
+
+	if len(cp.PendingProducts) > 0 {
+		baseDone := cp.LineDone
+		total := cp.LineTotal
+		if total <= 0 {
+			total = baseDone + len(cp.PendingProducts)
+		}
+		send("🔄 [断点续爬] 继续产品线 [%s] 剩余 %d 个型号...", cp.CurrentLineName, len(cp.PendingProducts))
+		res := e.crawlProductsConcurrent(ctx, cp.PendingProducts, cp.CurrentLineName, cp.CurrentLineCat, baseDone, total, send, onProgress)
+		if ctx.Err() != nil {
+			send("🛑 爬虫任务已被用户手动停止")
+			return stoppedOutcome()
+		}
+		accumDocs += res.docsCount
+		completedInBatch := len(cp.PendingProducts) - len(res.remaining)
+		accumProducts += completedInBatch
+		if res.blocked {
+			sendPauseNotice(send)
+			newDone := baseDone + completedInBatch
+			newCP := &CrawlCheckpoint{
+				Scope:              cp.Scope,
+				PendingProducts:    append([]store.Product(nil), res.remaining...),
+				CurrentLineName:    cp.CurrentLineName,
+				CurrentLineCat:     cp.CurrentLineCat,
+				LineDone:           newDone,
+				LineTotal:          total,
+				RemainingLines:     append([]store.ProductLine(nil), cp.RemainingLines...),
+				RemainingLineStart: cp.RemainingLineStart,
+				TotalLines:         cp.TotalLines,
+				AccumProducts:      accumProducts,
+				AccumDocs:          accumDocs,
+				Reason:             wsfPausedReason,
+			}
+			return blockedOutcome(newCP, wsfPausedReason)
+		}
+		cp.PendingProducts = nil
+		cp.LineDone = total
+	}
+
+	if len(cp.RemainingLines) > 0 {
+		var lineCatName func(store.ProductLine) string
+		verboseProductLine := false
+		if cp.Scope.isEmpty() {
+			lineCatName = func(line store.ProductLine) string { return line.CategoryID }
+			verboseProductLine = true
+		} else {
+			catName := cp.Scope.CategoryID
+			if cat, _ := e.repo.GetCategoryByID(cp.Scope.CategoryID); cat != nil && cat.Name != "" {
+				catName = cat.Name
+			}
+			lineCatName = func(store.ProductLine) string { return catName }
+		}
+		totalLines := cp.TotalLines
+		if totalLines < cp.RemainingLineStart+len(cp.RemainingLines) {
+			totalLines = cp.RemainingLineStart + len(cp.RemainingLines)
+		}
+		outcome, result := e.runLines(
+			ctx, cp.RemainingLines, cp.RemainingLineStart, totalLines, cp.Scope,
+			lineCatName, accumProducts, accumDocs, verboseProductLine, send, onProgress,
+		)
+		if outcome.kind != outcomeContinue {
+			return outcome
+		}
+		accumProducts = result.accumProducts
+		accumDocs = result.accumDocs
+	}
+
+	// 按爬取范围生成与原流程一致的完成日志
+	if cp.Scope.isEmpty() {
+		send("🎉 全量爬取任务完成！")
+		send("📊 统计报告: 产品线 = %d 条, 产品型号 = %d 个, 成功入库文档 = %d 篇",
+			cp.TotalLines, accumProducts, accumDocs)
+		return finishedOutcome("全量爬取完成")
+	}
+	if cp.Scope.CategoryID != "" && cp.Scope.LineID == "" && cp.Scope.Series == "" && cp.Scope.ProductID == "" {
+		catName := cp.Scope.CategoryID
+		if cat, _ := e.repo.GetCategoryByID(cp.Scope.CategoryID); cat != nil && cat.Name != "" {
+			catName = cat.Name
+		}
+		send("🎉 产品大类 [%s] 爬取完成！共处理 %d 条产品线，%d 个型号，%d 篇产品文档",
+			catName, cp.TotalLines, accumProducts, accumDocs)
+		return finishedOutcome("大类爬取完成")
+	}
+	if cp.Scope.Series != "" && cp.Scope.LineID != "" {
+		send("🎉 产品系列 [%s > %s] 爬取完成！共收录 %d 个型号，%d 篇产品文档",
+			cp.CurrentLineName, cp.Scope.Series, cp.LineTotal, accumDocs)
+		return finishedOutcome("产品系列爬取完成")
+	}
+	if cp.Scope.LineID != "" {
+		send("🎉 产品线 [%s] 爬取完成！共收录 %d 个型号，%d 篇产品文档",
+			cp.CurrentLineName, cp.LineTotal, accumDocs)
+		return finishedOutcome("产品线爬取完成")
+	}
+	send("🎉 断点续爬任务完成")
+	return finishedOutcome("爬取完成")
+}
+
 type crawlWorkerTask struct {
 	index    int
 	total    int
@@ -82,16 +901,28 @@ type crawlWorkerTask struct {
 	catName  string
 }
 
-// crawlProductsConcurrent 并发抓取产品型号列表（支持 1-32 线程自适应降级，遇错随机退避，还报错降为 1 线程）
+type batchCrawlResult struct {
+	docsCount int
+	blocked   bool
+	remaining []store.Product
+}
+
+// crawlProductsConcurrent 并发抓取产品型号列表（支持 1-32 线程自适应降级，遇错随机退避，WSF 拦截时精确收集未完成型号）
 func (e *CrawlerEngine) crawlProductsConcurrent(
 	ctx context.Context,
 	prods []store.Product,
 	lineName, catName string,
+	baseDone, total int,
 	send func(string, ...interface{}),
 	onProgress func(current, total int, currentItem string),
-) (int, bool) {
+) batchCrawlResult {
 	if len(prods) == 0 {
-		return 0, false
+		return batchCrawlResult{}
+	}
+
+	effectiveTotal := total
+	if effectiveTotal <= 0 {
+		effectiveTotal = baseDone + len(prods)
 	}
 
 	// 注册并发限制变动时的 UI / 日志通知回调
@@ -120,24 +951,40 @@ func (e *CrawlerEngine) crawlProductsConcurrent(
 		zap.Int("workers", numWorkers),
 		zap.Int("prodsCount", len(prods)),
 		zap.String("lineName", lineName),
+		zap.Int("baseDone", baseDone),
+		zap.Int("total", effectiveTotal),
 	)
 
-	taskChan := make(chan crawlWorkerTask, len(prods))
+	tasks := make([]crawlWorkerTask, len(prods))
 	for i, p := range prods {
-		taskChan <- crawlWorkerTask{
-			index:    i + 1,
-			total:    len(prods),
+		tasks[i] = crawlWorkerTask{
+			index:    baseDone + i + 1,
+			total:    effectiveTotal,
 			prod:     p,
 			lineName: lineName,
 			catName:  catName,
 		}
 	}
-	close(taskChan)
+	completed := make([]atomic.Bool, len(prods))
 
 	var totalDocsCount int64
 	var completedCount int64
+	var nextIndex int64 = -1
 	var wsfBlocked atomic.Bool
 	var wg sync.WaitGroup
+
+	reportWsf := func(workerTag string, prod store.Product, workerID int) {
+		if wsfBlocked.CompareAndSwap(false, true) {
+			logger.Warn(fmt.Sprintf("%s 触发华为网关安全拦截", workerTag),
+				zap.Int("workerId", workerID),
+				zap.String("product", prod.Name),
+			)
+			send("   %s 🚨【安全拦截与自动熔断】检测到华为网关 WSF Check 校验拦截！请在系统设置中填入 Cookie。", workerTag)
+			if onProgress != nil {
+				onProgress(baseDone+int(atomic.LoadInt64(&completedCount)), effectiveTotal, fmt.Sprintf("🚨 触发安全拦截: 型号 %s (%s)", prod.Name, workerTag))
+			}
+		}
+	}
 
 	for w := 1; w <= numWorkers; w++ {
 		wg.Add(1)
@@ -166,17 +1013,12 @@ func (e *CrawlerEngine) crawlProductsConcurrent(
 					return
 				}
 
-				// 从任务队列中提取任务
-				var task crawlWorkerTask
-				select {
-				case <-ctx.Done():
+				// 从任务队列中原子领取任务
+				idx := int(atomic.AddInt64(&nextIndex, 1))
+				if idx >= len(tasks) {
 					return
-				case t, ok := <-taskChan:
-					if !ok {
-						return
-					}
-					task = t
 				}
+				task := tasks[idx]
 
 				if wsfBlocked.Load() {
 					return
@@ -191,7 +1033,16 @@ func (e *CrawlerEngine) crawlProductsConcurrent(
 				)
 
 				workerCtx := WithWorkerContext(ctx, workerID)
-				e.catCrawler.FetchSubModelsAndVersionsWithContext(workerCtx, prod.ID)
+				if _, _, subErr := e.catCrawler.FetchSubModelsAndVersionsWithContext(workerCtx, prod.ID); subErr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					if IsWsfCheckError(subErr) {
+						reportWsf(workerTag, prod, workerID)
+						return
+					}
+					logger.Warn(fmt.Sprintf("%s 型号 [%s] 子型号与版本抓取失败: %v", workerTag, prod.Name, subErr))
+				}
 
 				// 抓取文档（支持在遇到 429 等可重试错误时自动退避重试，防止因并发瞬态丢任务）
 				var docs []store.Document
@@ -221,6 +1072,10 @@ func (e *CrawlerEngine) crawlProductsConcurrent(
 					}
 				}
 
+				if ctx.Err() != nil {
+					return
+				}
+
 				if err == nil && len(docs) > 0 {
 					atomic.AddInt64(&totalDocsCount, int64(len(docs)))
 					send("   %s 📄 型号 [%s] 发现并入库 %d 篇产品文档", workerTag, prod.Name, len(docs))
@@ -230,61 +1085,71 @@ func (e *CrawlerEngine) crawlProductsConcurrent(
 						zap.Int("docCount", len(docs)),
 					)
 				} else if IsWsfCheckError(err) {
-					wsfBlocked.Store(true)
-					logger.Warn(fmt.Sprintf("%s 触发华为网关安全拦截", workerTag),
-						zap.Int("workerId", workerID),
-						zap.String("product", prod.Name),
-					)
-					send("   %s 🚨【安全拦截与自动熔断】检测到华为网关 WSF Check 校验拦截！请在系统设置中填入 Cookie。", workerTag)
-					if onProgress != nil {
-						onProgress(int(atomic.LoadInt64(&completedCount)), task.total, fmt.Sprintf("🚨 触发安全拦截: 型号 %s (%s)", prod.Name, workerTag))
-					}
+					reportWsf(workerTag, prod, workerID)
 					return
 				} else if err != nil {
 					logger.Warn(fmt.Sprintf("%s 型号 [%s] 抓取文档失败: %v", workerTag, prod.Name, err))
 				}
 
+				completed[idx].Store(true)
 				done := atomic.AddInt64(&completedCount, 1)
 				if onProgress != nil {
-					onProgress(int(done), task.total, fmt.Sprintf("型号: %s (%s)", prod.Name, workerTag))
+					onProgress(baseDone+int(done), effectiveTotal, fmt.Sprintf("型号: %s (%s)", prod.Name, workerTag))
 				}
 			}
 		})
 	}
 
 	wg.Wait()
-	return int(totalDocsCount), wsfBlocked.Load()
+
+	var remaining []store.Product
+	if wsfBlocked.Load() {
+		remaining = make([]store.Product, 0)
+		for i := range prods {
+			if !completed[i].Load() {
+				remaining = append(remaining, prods[i])
+			}
+		}
+	}
+	return batchCrawlResult{
+		docsCount: int(totalDocsCount),
+		blocked:   wsfBlocked.Load(),
+		remaining: remaining,
+	}
+}
+
+func (e *CrawlerEngine) beginCrawl() (context.Context, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.state == statePausedBlocked {
+		return nil, fmt.Errorf("存在已暂停的爬取任务，请先点击【继续爬取】或停止当前任务")
+	}
+	if e.state == stateRunning {
+		return nil, fmt.Errorf("爬虫任务正在运行中，请勿重复启动")
+	}
+	e.state = stateRunning
+	e.clearCheckpointLocked()
+	ctx, cancel := context.WithCancel(context.Background())
+	e.cancelFunc = cancel
+	return ctx, nil
 }
 
 // StartFullCrawl 启动全量深度爬取（大类 -> 产品线 -> 型号 -> 版本 -> 文档）
 func (e *CrawlerEngine) StartFullCrawl(onLog func(string), onProgress func(current, total int, currentItem string)) error {
-	e.mu.Lock()
-	if e.isBusy {
-		e.mu.Unlock()
-		logger.Warn("尝试启动全量爬虫失败：已有任务正在运行中")
-		return fmt.Errorf("爬虫任务正在运行中，请勿重复启动")
+	ctx, err := e.beginCrawl()
+	if err != nil {
+		logger.Warn("尝试启动全量爬虫失败：已有任务正在运行或处于暂停状态", zap.Error(err))
+		return err
 	}
-	e.isBusy = true
-	ctx, cancel := context.WithCancel(context.Background())
-	e.cancelFunc = cancel
-	e.mu.Unlock()
 
-	cfg := config.GetConfig()
 	threads := 1
-	if cfg.CrawlerThreads > 0 {
+	if cfg := config.GetConfig(); cfg.CrawlerThreads > 0 {
 		threads = cfg.CrawlerThreads
 	}
 	logger.Info("启动全量深度文档爬取任务", zap.Int("crawlerThreads", threads))
-	e.limiter.Reset(threads)
+	e.resetLimiterFromConfig()
 
 	logger.SafeGo("full-crawl-main", func() {
-		defer func() {
-			e.mu.Lock()
-			e.isBusy = false
-			e.cancelFunc = nil
-			e.mu.Unlock()
-		}()
-
 		send := func(format string, a ...interface{}) {
 			msg := fmt.Sprintf(format, a...)
 			logger.Info(msg)
@@ -292,75 +1157,11 @@ func (e *CrawlerEngine) StartFullCrawl(onLog func(string), onProgress func(curre
 				onLog(msg)
 			}
 		}
-
-		send("🚀 启动华为官网全量深度文档爬取任务 (初始并发线程数: %d)...", e.limiter.GetLimit())
-		startTime := time.Now()
-
-		// 1. 抓取产品大类与产品线
-		send("【步骤 1/3】正在连接华为官网，抓取全部产品大类与产品线列表...")
-		categories, err := e.catCrawler.FetchCategories()
-		if err != nil {
-			send("❌ 获取产品分类失败: %v", err)
-			e.notifyFinished(false, "获取分类失败")
-			return
+		outcome := e.executeFullCrawl(ctx, CrawlScope{}, send, onProgress)
+		if ctx.Err() != nil && outcome.kind == outcomeBlocked {
+			outcome = stoppedOutcome()
 		}
-		send("✅ 成功获取并入库 %d 个产品大类", len(categories))
-
-		// 获取数据库中所有产品线
-		var allLines []store.ProductLine
-		for _, cat := range categories {
-			lines, _ := e.repo.GetProductLinesByCategoryID(cat.ID)
-			allLines = append(allLines, lines...)
-		}
-		totalLines := len(allLines)
-		send("✅ 共找到 %d 条二级产品线", totalLines)
-
-		var totalProductsCount int
-		var totalDocsCount int
-
-		// 2. 遍历每条产品线，抓取型号树并并发抓取文档
-		send("【步骤 2/3】开始遍历所有产品线，抓取各产品线下的型号树与系列列表...")
-		for lineIdx, line := range allLines {
-			select {
-			case <-ctx.Done():
-				send("🛑 爬虫任务已被用户手动停止")
-				e.notifyFinished(false, "任务已停止")
-				return
-			default:
-			}
-
-			if onProgress != nil {
-				onProgress(lineIdx+1, totalLines, fmt.Sprintf("产品线: %s", line.Name))
-			}
-
-			send("   [%d/%d] 正在分析产品线: %s (PID: %s)...", lineIdx+1, totalLines, line.Name, line.ProID)
-			prods, err := e.catCrawler.FetchProductsByLineWithContext(ctx, line.ID, line.ProID)
-			if err != nil {
-				send("   ⚠️ 产品线 [%s] 获取型号异常: %v", line.Name, err)
-				continue
-			}
-			totalProductsCount += len(prods)
-			send("   └─ 成功收录 %d 个产品型号，启动 %d 线程并发解析文档...", len(prods), e.limiter.GetLimit())
-
-			// 3. 并发抓取型号文档
-			docsCount, wsfBlocked := e.crawlProductsConcurrent(ctx, prods, line.Name, line.CategoryID, send, onProgress)
-			totalDocsCount += docsCount
-			if wsfBlocked {
-				e.notifyFinished(false, "网关安全拦截已熔断")
-				return
-			}
-		}
-
-		elapsed := time.Since(startTime).Round(time.Second)
-		logger.Info("全量爬取任务完成",
-			zap.Duration("elapsed", elapsed),
-			zap.Int("lines", totalLines),
-			zap.Int("products", totalProductsCount),
-			zap.Int("docs", totalDocsCount),
-		)
-		send("🎉 全量爬取任务完成！耗时: %v", elapsed)
-		send("📊 统计报告: 产品线 = %d 条, 产品型号 = %d 个, 成功入库文档 = %d 篇", totalLines, totalProductsCount, totalDocsCount)
-		e.notifyFinished(true, "全量爬取完成")
+		e.completeRun(outcome)
 	})
 
 	return nil
@@ -377,23 +1178,22 @@ func (e *CrawlerEngine) StartScopedCrawl(
 		return e.StartFullCrawl(onLog, onProgress)
 	}
 
-	e.mu.Lock()
-	if e.isBusy {
-		e.mu.Unlock()
-		logger.Warn("尝试启动定向爬虫失败：已有任务正在运行中")
-		return fmt.Errorf("爬虫任务正在运行中，请稍候")
+	scope := CrawlScope{
+		CategoryID: categoryID,
+		LineID:     lineID,
+		Series:     series,
+		ProductID:  productID,
 	}
-	e.isBusy = true
-	ctx, cancel := context.WithCancel(context.Background())
-	e.cancelFunc = cancel
-	e.mu.Unlock()
+	ctx, err := e.beginCrawl()
+	if err != nil {
+		logger.Warn("尝试启动定向爬虫失败：已有任务正在运行或处于暂停状态", zap.Error(err))
+		return err
+	}
 
-	cfg := config.GetConfig()
 	threads := 1
-	if cfg.CrawlerThreads > 0 {
+	if cfg := config.GetConfig(); cfg.CrawlerThreads > 0 {
 		threads = cfg.CrawlerThreads
 	}
-
 	logger.Info("启动定向爬取任务",
 		zap.String("categoryId", categoryID),
 		zap.String("lineId", lineID),
@@ -401,16 +1201,9 @@ func (e *CrawlerEngine) StartScopedCrawl(
 		zap.String("productId", productID),
 		zap.Int("crawlerThreads", threads),
 	)
-	e.limiter.Reset(threads)
+	e.resetLimiterFromConfig()
 
 	logger.SafeGo("scoped-crawl-main", func() {
-		defer func() {
-			e.mu.Lock()
-			e.isBusy = false
-			e.cancelFunc = nil
-			e.mu.Unlock()
-		}()
-
 		send := func(format string, a ...interface{}) {
 			msg := fmt.Sprintf(format, a...)
 			logger.Info(msg)
@@ -418,177 +1211,52 @@ func (e *CrawlerEngine) StartScopedCrawl(
 				onLog(msg)
 			}
 		}
-
-		// 1. 单个产品型号定向爬取
-		if productID != "" {
-			prod, _ := e.repo.GetProductByID(productID)
-			prodName := productID
-			lineName := ""
-			if prod != nil {
-				prodName = prod.Name
-				lineName = prod.ProductLineID
-			} else {
-				prod = &store.Product{ID: productID, Name: productID}
-			}
-
-			workerCtx := WithWorkerContext(ctx, 1)
-			logger.Info("[爬虫-1] 定向抓取单个型号", zap.Int("workerId", 1), zap.String("product", prodName), zap.String("productId", productID))
-			send("🚀 [爬虫-1] 启动指定产品型号 [%s] 定向爬取...", prodName)
-			if onProgress != nil {
-				onProgress(1, 1, fmt.Sprintf("型号: %s ([爬虫-1])", prodName))
-			}
-
-			e.catCrawler.FetchSubModelsAndVersionsWithContext(workerCtx, prod.ID)
-			docs, err := e.docCrawler.FetchDocsByProductWithContext(workerCtx, *prod, lineName, "")
-			if err != nil {
-				if IsWsfCheckError(err) {
-					logger.Warn("[爬虫-1] 网关 WSF 安全校验拦截熔断", zap.Int("workerId", 1), zap.String("product", prodName))
-					send("🚨 [爬虫-1]【安全拦截与自动熔断】检测到华为网关 WSF Check 校验拦截！请在系统设置中填入 Cookie。")
-					e.notifyFinished(false, "网关安全拦截已熔断")
-					return
-				}
-				logger.Error("[爬虫-1] 抓取型号文档异常", zap.Int("workerId", 1), zap.String("product", prodName), zap.Error(err))
-				send("⚠️ [爬虫-1] 抓取型号 [%s] 文档异常: %v", prodName, err)
-				e.notifyFinished(false, "抓取文档异常")
-				return
-			}
-
-			logger.Info("[爬虫-1] 型号定向爬取完成", zap.Int("workerId", 1), zap.String("product", prodName), zap.Int("docCount", len(docs)))
-			send("🎉 [爬虫-1] 产品型号 [%s] 爬取完成！共入库 %d 篇产品文档", prodName, len(docs))
-			e.notifyFinished(true, "产品型号爬取完成")
-			return
+		outcome := e.executeScope(ctx, scope, send, onProgress)
+		if ctx.Err() != nil && outcome.kind == outcomeBlocked {
+			outcome = stoppedOutcome()
 		}
+		e.completeRun(outcome)
+	})
 
-		// 2. 指定产品系列定向爬取 (例如：交换机下的“园区网络解决方案”或“园区交换机”)
-		if series != "" && lineID != "" {
-			line, _ := e.repo.GetProductLineByID(lineID)
-			lineName := lineID
-			linePID := lineID
-			if line != nil {
-				lineName = line.Name
-				if line.ProID != "" {
-					linePID = line.ProID
-				}
+	return nil
+}
+
+// Continue 从最近一次 WSF 拦截保存的断点继续爬取剩余全部工作
+func (e *CrawlerEngine) Continue(onLog func(string), onProgress func(current, total int, currentItem string)) error {
+	e.mu.Lock()
+	if e.state != statePausedBlocked || e.checkpoint == nil {
+		e.mu.Unlock()
+		return fmt.Errorf("当前没有已暂停的爬取任务可继续")
+	}
+	cp := cloneCheckpoint(e.checkpoint)
+	e.state = stateRunning
+	ctx, cancel := context.WithCancel(context.Background())
+	e.cancelFunc = cancel
+	e.mu.Unlock()
+
+	logger.Info("从断点继续爬取任务",
+		zap.String("categoryId", cp.Scope.CategoryID),
+		zap.String("lineId", cp.Scope.LineID),
+		zap.String("series", cp.Scope.Series),
+		zap.String("productId", cp.Scope.ProductID),
+		zap.Int("pendingProducts", len(cp.PendingProducts)),
+		zap.Int("remainingLines", len(cp.RemainingLines)),
+	)
+	e.resetLimiterFromConfig()
+
+	logger.SafeGo("crawl-resume-main", func() {
+		send := func(format string, a ...interface{}) {
+			msg := fmt.Sprintf(format, a...)
+			logger.Info(msg)
+			if onLog != nil {
+				onLog(msg)
 			}
-
-			logger.Info("定向抓取产品系列", zap.String("lineName", lineName), zap.String("series", series))
-			send("🚀 启动产品系列 [%s > %s] 定向深度爬取 (并发线程数: %d)...", lineName, series, e.limiter.GetLimit())
-
-			// 先确保本地数据库或远程已加载该产品线下的所有型号
-			allProds, _ := e.repo.GetProductsByProductLineIDAndSeries(lineID, series)
-			if len(allProds) == 0 {
-				e.catCrawler.FetchProductsByLineWithContext(ctx, lineID, linePID)
-				allProds, _ = e.repo.GetProductsByProductLineIDAndSeries(lineID, series)
-			}
-
-			if len(allProds) == 0 {
-				send("⚠️ 未在系列 [%s] 下找到有效产品型号", series)
-				e.notifyFinished(false, "未找到该系列下的型号")
-				return
-			}
-
-			send("✅ 该系列下共发现 %d 个产品型号，启动并发抓取文档...", len(allProds))
-			docCount, wsfBlocked := e.crawlProductsConcurrent(ctx, allProds, lineName, "", send, onProgress)
-			if wsfBlocked {
-				e.notifyFinished(false, "网关安全拦截已熔断")
-				return
-			}
-
-			send("🎉 产品系列 [%s > %s] 爬取完成！共收录 %d 个型号，%d 篇产品文档", lineName, series, len(allProds), docCount)
-			e.notifyFinished(true, "产品系列爬取完成")
-			return
 		}
-
-		// 3. 二级产品线定向爬取
-		if lineID != "" {
-			line, _ := e.repo.GetProductLineByID(lineID)
-			lineName := lineID
-			linePID := lineID
-			if line != nil {
-				lineName = line.Name
-				if line.ProID != "" {
-					linePID = line.ProID
-				}
-			}
-
-			logger.Info("定向抓取产品线", zap.String("lineName", lineName), zap.String("lineId", lineID))
-			send("🚀 启动指定产品线 [%s] 快速深度爬取 (并发线程数: %d)...", lineName, e.limiter.GetLimit())
-			prods, err := e.catCrawler.FetchProductsByLineWithContext(ctx, lineID, linePID)
-			if err != nil {
-				logger.Error("获取产品型号列表失败", zap.String("lineName", lineName), zap.Error(err))
-				send("❌ 获取产品型号列表失败: %v", err)
-				e.notifyFinished(false, "获取型号列表失败")
-				return
-			}
-			send("✅ 成功发现 %d 个产品型号，启动并发抓取型号版本与文档...", len(prods))
-
-			docCount, wsfBlocked := e.crawlProductsConcurrent(ctx, prods, lineName, "", send, onProgress)
-			if wsfBlocked {
-				e.notifyFinished(false, "网关安全拦截已熔断")
-				return
-			}
-
-			send("🎉 产品线 [%s] 爬取完成！共收录 %d 个型号，%d 篇产品文档", lineName, len(prods), docCount)
-			e.notifyFinished(true, "产品线爬取完成")
-			return
+		outcome := e.executeCheckpoint(ctx, cp, send, onProgress)
+		if ctx.Err() != nil && outcome.kind == outcomeBlocked {
+			outcome = stoppedOutcome()
 		}
-
-		// 3. 产品大类定向爬取
-		if categoryID != "" {
-			cat, _ := e.repo.GetCategoryByID(categoryID)
-			catName := categoryID
-			if cat != nil {
-				catName = cat.Name
-			}
-
-			logger.Info("定向抓取产品大类", zap.String("catName", catName), zap.String("categoryId", categoryID))
-			send("🚀 启动产品大类 [%s] 全量深度爬取 (并发线程数: %d)...", catName, e.limiter.GetLimit())
-			lines, _ := e.repo.GetProductLinesByCategoryID(categoryID)
-			if len(lines) == 0 {
-				e.catCrawler.FetchCategories()
-				lines, _ = e.repo.GetProductLinesByCategoryID(categoryID)
-			}
-
-			send("✅ 该大类下共发现 %d 条二级产品线", len(lines))
-			var totalProds int
-			var totalDocs int
-
-			for lineIdx, line := range lines {
-				select {
-				case <-ctx.Done():
-					send("🛑 任务已被用户手动停止")
-					e.notifyFinished(false, "任务已停止")
-					return
-				default:
-				}
-
-				if onProgress != nil {
-					onProgress(lineIdx+1, len(lines), fmt.Sprintf("产品线: %s", line.Name))
-				}
-
-				send("   [%d/%d] 正在分析产品线: %s (PID: %s)...", lineIdx+1, len(lines), line.Name, line.ProID)
-				prods, err := e.catCrawler.FetchProductsByLineWithContext(ctx, line.ID, line.ProID)
-				if err != nil {
-					send("   ⚠️ 产品线 [%s] 获取型号异常: %v", line.Name, err)
-					continue
-				}
-				totalProds += len(prods)
-
-				docsCount, wsfBlocked := e.crawlProductsConcurrent(ctx, prods, line.Name, catName, send, onProgress)
-				totalDocs += docsCount
-				if wsfBlocked {
-					e.notifyFinished(false, "网关安全拦截已熔断")
-					return
-				}
-			}
-
-			send("🎉 产品大类 [%s] 爬取完成！共处理 %d 条产品线，%d 个型号，%d 篇产品文档", catName, len(lines), totalProds, totalDocs)
-			e.notifyFinished(true, "大类爬取完成")
-			return
-		}
-
-		// 4. 若无指定，执行全量深度爬取
-		_ = e.StartFullCrawl(onLog, onProgress)
+		e.completeRun(outcome)
 	})
 
 	return nil
