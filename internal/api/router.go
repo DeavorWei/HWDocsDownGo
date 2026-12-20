@@ -81,6 +81,10 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 	if staticFS != nil {
 		indexHTML, _ := fs.ReadFile(staticFS, "index.html")
 		r.NoRoute(func(c *gin.Context) {
+			// 禁止浏览器缓存嵌入式前端，避免程序升级后仍加载旧版页面
+			c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+			c.Header("Pragma", "no-cache")
+			c.Header("Expires", "0")
 			path := strings.TrimPrefix(c.Request.URL.Path, "/")
 			if path != "" && path != "index.html" {
 				if data, err := fs.ReadFile(staticFS, path); err == nil {
