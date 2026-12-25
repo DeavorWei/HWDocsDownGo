@@ -134,6 +134,7 @@ func main() {
 	crawlerEngine.SetICSLiteClient(icsLiteClient)
 
 	houpCertMgr := houp.NewCertManager(repo, uniportalAuth.GetStatus().DeviceID)
+	houpCertMgr.SetAuthProvider(uniportalAuth)
 	houpCertMgr.SetHTTPClient(&http.Client{
 		Timeout:   30 * time.Second,
 		Transport: &http.Transport{Proxy: proxy.GlobalProxyFunc},

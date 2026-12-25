@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
 	"hwdocsdown/internal/browserdl"
 	"hwdocsdown/internal/config"
 	"hwdocsdown/internal/houp"
+	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/proxy"
 	"hwdocsdown/internal/reader"
 	"hwdocsdown/internal/schedule"
@@ -62,6 +64,7 @@ func (h *ServerHandler) UpdateProxyConfig(c *gin.Context) {
 		fail(c, 400, "参数格式错误")
 		return
 	}
+	logger.Info("API 更新代理配置", zap.String("mode", req.Mode), zap.String("url", req.URL))
 	if err := h.proxyMgr.Update(req.Mode, req.URL, req.User, req.Password, req.KeepExistingPass); err != nil {
 		fail(c, 400, err.Error())
 		return
@@ -101,6 +104,7 @@ func (h *ServerHandler) IssueHOUPCert(c *gin.Context) {
 		fail(c, 500, "HOUP 证书模块未初始化")
 		return
 	}
+	logger.Info("API 接收到签发 HOUP mTLS 客户端证书请求")
 	st, err := h.houpCertMgr.IssueCert(c.Request.Context())
 	if err != nil {
 		fail(c, 502, err.Error())
@@ -114,6 +118,7 @@ func (h *ServerHandler) RenewHOUPCert(c *gin.Context) {
 		fail(c, 500, "HOUP 证书模块未初始化")
 		return
 	}
+	logger.Info("API 接收到续期 HOUP mTLS 客户端证书请求")
 	st, err := h.houpCertMgr.RenewCert(c.Request.Context())
 	if err != nil {
 		fail(c, 502, err.Error())
@@ -217,6 +222,7 @@ func (h *ServerHandler) DownloadHOUPSoftware(c *gin.Context) {
 		fail(c, 403, "拒绝非华为白名单域名直链")
 		return
 	}
+	logger.Info("API 入队 HOUP 软件直链下载", zap.String("fileName", req.FileName), zap.String("url", req.DownloadURL))
 	task, err := h.downManager.AddDirectURLTask(req.FileName, req.DownloadURL, "", "houp")
 	if err != nil {
 		fail(c, 500, err.Error())
@@ -315,6 +321,7 @@ func (h *ServerHandler) RunScheduleJob(c *gin.Context) {
 		fail(c, 500, "调度器未初始化")
 		return
 	}
+	logger.Info("API 手动触发定时巡检任务", zap.String("job", c.Param("job")))
 	msg, err := h.scheduler.TriggerJob(c.Request.Context(), c.Param("job"))
 	if err != nil {
 		fail(c, 400, err.Error())
@@ -370,6 +377,7 @@ func (h *ServerHandler) DiffReaderTOC(c *gin.Context) {
 		fail(c, 400, "请指定 libA 和 libB")
 		return
 	}
+	logger.Debug("API 执行离线文档库 TOC 对比", zap.String("libA", libA), zap.String("libB", libB))
 	tocA, err := h.readerMgr.GetTOC(libA)
 	if err != nil {
 		fail(c, 404, "读取 libA 失败: "+err.Error())

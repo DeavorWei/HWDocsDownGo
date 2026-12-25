@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
 )
 
@@ -66,6 +69,7 @@ func (m *ReaderManager) openZip(libID, filePath string) (*zip.ReadCloser, error)
 	}
 	zr, err := zip.OpenReader(filePath)
 	if err != nil {
+		logger.Error("离线阅读器打开文档包 ZIP 失败", zap.String("libId", libID), zap.String("filePath", filePath), zap.Error(err))
 		return nil, fmt.Errorf("打开文档包失败: %w", err)
 	}
 	if m.lru.Len() >= maxPoolSize {
@@ -75,10 +79,12 @@ func (m *ReaderManager) openZip(libID, filePath string) (*zip.ReadCloser, error)
 			_ = oe.zr.Close()
 			delete(m.entries, oe.libID)
 			m.lru.Remove(oldest)
+			logger.Debug("离线阅读器 LRU 句柄池淘汰最久未用文档包", zap.String("evictedLibId", oe.libID))
 		}
 	}
 	elem := m.lru.PushFront(&poolEntry{libID: libID, path: filePath, zr: zr})
 	m.entries[libID] = elem
+	logger.Debug("离线阅读器打开并缓存文档包句柄", zap.String("libId", libID), zap.String("filePath", filePath), zap.Int("poolSize", m.lru.Len()))
 	return zr, nil
 }
 
@@ -114,7 +120,13 @@ func (m *ReaderManager) GetTOC(libID string) ([]TOCNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseTOCFromZip(&zr.Reader, lib.Format)
+	nodes, err := ParseTOCFromZip(&zr.Reader, lib.Format)
+	if err != nil {
+		logger.Warn("离线阅读器解析目录树失败", zap.String("libId", libID), zap.String("format", lib.Format), zap.Error(err))
+		return nil, err
+	}
+	logger.Debug("离线阅读器解析目录树成功", zap.String("libId", libID), zap.String("format", lib.Format), zap.Int("topNodes", len(nodes)))
+	return nodes, nil
 }
 
 // ParseTOCFromZip 直接从 zip.Reader 提取目录树（便于单元测试）
@@ -229,13 +241,19 @@ func firstNonEmpty(vals ...string) string {
 func (m *ReaderManager) ReadAsset(libID, assetPath string) ([]byte, string, error) {
 	safePath, err := sanitizeZipAssetPath(assetPath)
 	if err != nil {
+		logger.Warn("离线阅读器拒绝非法资源路径", zap.String("libId", libID), zap.String("assetPath", assetPath), zap.Error(err))
 		return nil, "", err
 	}
 	_, zr, err := m.resolveLibrary(libID)
 	if err != nil {
 		return nil, "", err
 	}
-	return readAssetFromZip(&zr.Reader, safePath)
+	data, ct, err := readAssetFromZip(&zr.Reader, safePath)
+	if err != nil {
+		logger.Debug("离线阅读器读取资源未命中", zap.String("libId", libID), zap.String("safePath", safePath), zap.Error(err))
+		return nil, "", err
+	}
+	return data, ct, nil
 }
 
 func sanitizeZipAssetPath(raw string) (string, error) {

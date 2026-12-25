@@ -26,6 +26,7 @@ var (
 	reStripDocTypeParen = regexp.MustCompile(`(?i)\s*[\(（](?:hdx|chm|pdf|zip|多媒体)[\)）]`)
 	reStripVersionTag   = regexp.MustCompile(`(?i)\s*(?:V\d{3}R\d{3}(?:C\d{2}(?:&C\d{2})*|[,&\s]*[CB]\d+)*(?:SP[HC]\d+)?|R[a-zA-Z0-9]{3}C[a-zA-Z0-9]{2}L[a-zA-Z0-9]{5})`)
 	reStripDotVersion   = regexp.MustCompile(`(?i)\s+\d{1,4}\.\d{1,4}(?:\.[a-zA-Z0-9-]{1,14})?(?:\.[a-zA-Z0-9]{1,8})?(?:\s|$)`)
+	reStripTrailingRev  = regexp.MustCompile(`\s+(?:Draft\s+[A-Z]|\d{2})$`)
 )
 
 // AutoUpdateLevel 对应 ICSLite HdxAutoUpdate 枚举
@@ -390,7 +391,7 @@ func CompareProductVersion(a, b string) (int, error) {
 	}
 }
 
-// ExtractProductVersion 从文档标题中提取 VRC/RCL/DOT 版本号
+// ExtractProductVersion 从文档标题或版本字符串中提取纯 VRC/RCL/DOT 版本号
 func ExtractProductVersion(name string) string {
 	if m := reExtractVRC.FindString(name); m != "" {
 		return strings.TrimSpace(m)
@@ -404,12 +405,30 @@ func ExtractProductVersion(name string) string {
 	return ""
 }
 
-// StripVersionAndFormat 计算文档同系列分组基准键（剥离格式括号与 VRC/RCL/DOT 版本号）
+// NormalizeProductVersion 从 versionName 和 docName 中提取标准化纯版本号（修复如 "S3700&S5700 V600R026C00" 无法直接匹配 IsVRC 的问题）
+func NormalizeProductVersion(versionName, docName string) string {
+	v := strings.TrimSpace(versionName)
+	if v != "" {
+		if IsVRC(v) || IsRCL(v) || IsDOT(v) {
+			return v
+		}
+		if ext := ExtractProductVersion(v); ext != "" {
+			return ext
+		}
+	}
+	if ext := ExtractProductVersion(docName); ext != "" {
+		return ext
+	}
+	return v
+}
+
+// StripVersionAndFormat 计算文档同系列分组基准键（剥离格式括号、VRC/RCL/DOT 版本号与末尾修订号）
 func StripVersionAndFormat(name, docType string) string {
 	clean := reStripDocTypeParen.ReplaceAllString(name, "")
 	clean = reStripVersionTag.ReplaceAllString(clean, "")
 	clean = reStripDotVersion.ReplaceAllString(clean, " ")
 	clean = strings.Join(strings.Fields(clean), " ")
+	clean = reStripTrailingRev.ReplaceAllString(clean, "")
 	return strings.TrimSpace(clean) + "::" + docType
 }
 

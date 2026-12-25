@@ -242,8 +242,12 @@ func parseLogLevel(levelStr string) zapcore.Level {
 
 // SetLevel 动态调整日志输出级别 (debug / info / warn / error)
 func SetLevel(levelStr string) {
+	old := atomicLevel.Level().String()
 	lvl := parseLogLevel(levelStr)
 	atomicLevel.SetLevel(lvl)
+	if L != nil && old != lvl.String() {
+		L.Info("动态调整系统日志输出级别", zap.String("oldLevel", old), zap.String("newLevel", lvl.String()))
+	}
 }
 
 // GetLevel 获取当前日志级别字符串
@@ -303,6 +307,16 @@ func Debug(msg string, fields ...zap.Field) {
 	}
 	if atomicLevel.Enabled(zapcore.DebugLevel) {
 		broadcast("DEBUG", formatLogMsg(msg, fields...))
+	}
+}
+
+func Debugf(template string, args ...interface{}) {
+	msg := fmt.Sprintf(template, args...)
+	if Sugar != nil {
+		Sugar.Debugf(template, args...)
+	}
+	if atomicLevel.Enabled(zapcore.DebugLevel) {
+		broadcast("DEBUG", msg)
 	}
 }
 

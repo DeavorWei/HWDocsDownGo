@@ -281,10 +281,7 @@ func MarkNewVersions(docs []store.Document) {
 	}
 
 	toVerInfo := func(d *store.Document) version.DocVersionInfo {
-		prodVer := d.VersionName
-		if prodVer == "" {
-			prodVer = version.ExtractProductVersion(d.Name)
-		}
+		prodVer := version.NormalizeProductVersion(d.VersionName, d.Name)
 		return version.DocVersionInfo{
 			LibName:        d.Name,
 			LibID:          d.LibID,

@@ -124,3 +124,56 @@ func TestSanitizeFileName(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadManager_ClearTaskRecords_DoesNotDeleteFiles(t *testing.T) {
+	tempDir := t.TempDir()
+	db, err := store.InitDB(filepath.Join(tempDir, "clear_mgr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.Close()
+		}
+	}()
+	repo := store.NewRepository(db)
+
+	localFile := filepath.Join(tempDir, "keep_me.hdx")
+	if err := os.WriteFile(localFile, []byte("precious local document"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = repo.CreateDownloadTask(&store.DownloadTask{
+		ID:       "TASK-KEEP1",
+		DocNID:   "KEEP1",
+		DocName:  "Keep Local File Doc",
+		FileName: "keep_me.hdx",
+		SavePath: localFile,
+		Status:   int(StatusCompleted),
+	})
+
+	dm := NewDownloadManager(repo, nil)
+	defer dm.StopAll()
+
+	cleared, err := dm.ClearTaskRecords("all")
+	if err != nil {
+		t.Fatalf("ClearTaskRecords failed: %v", err)
+	}
+	if cleared != 1 {
+		t.Fatalf("expected 1 cleared record, got %d", cleared)
+	}
+
+	tasks, _ := repo.GetAllDownloadTasks()
+	if len(tasks) != 0 {
+		t.Fatalf("expected 0 remaining tasks, got %d", len(tasks))
+	}
+
+	// 核心断言：本地已下载文件必须完整保留
+	content, err := os.ReadFile(localFile)
+	if err != nil {
+		t.Fatalf("local file must NOT be deleted when clearing task records: %v", err)
+	}
+	if string(content) != "precious local document" {
+		t.Fatalf("local file content altered: %q", string(content))
+	}
+}

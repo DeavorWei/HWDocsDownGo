@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
 	"hwdocsdown/internal/auth"
 	"hwdocsdown/internal/browserdl"
 	"hwdocsdown/internal/downloader"
+	"hwdocsdown/internal/logger"
 )
 
 // SetPhase2Components 注入 Phase 2 组件（Uniportal OAuth2、浏览器接管、51299 兼容服务、云端离线队列）
@@ -51,8 +53,11 @@ func (h *ServerHandler) StartAuthLogin(c *gin.Context) {
 		return
 	}
 	loginURL := h.uniportalAuth.BuildLoginURL(req.Lang)
+	logger.Info("API 启动 Uniportal OAuth2 登录流程", zap.String("lang", req.Lang), zap.Bool("openWindow", req.OpenWindow))
 	if req.OpenWindow {
-		_ = auth.OpenLoginWindow(loginURL)
+		if oErr := auth.OpenLoginWindow(loginURL); oErr != nil {
+			logger.Warn("打开系统浏览器登录窗口失败", zap.Error(oErr))
+		}
 	}
 	success(c, gin.H{
 		"loginUrl": loginURL,
@@ -194,6 +199,7 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 			skipped++
 		}
 	}
+	logger.Info("API 拉取云端离线下载队列完成", zap.Int("total", len(list)), zap.Int("added", added), zap.Int("skipped", skipped))
 	success(c, gin.H{
 		"total":   len(list),
 		"added":   added,
@@ -214,6 +220,7 @@ func (h *ServerHandler) GetTrashedTasks(c *gin.Context) {
 
 func (h *ServerHandler) RestoreTask(c *gin.Context) {
 	taskID := c.Param("id")
+	logger.Info("API 从回收站恢复下载任务", zap.String("taskId", taskID))
 	if err := h.downManager.RestoreTask(taskID); err != nil {
 		fail(c, 500, err.Error())
 		return
@@ -224,6 +231,7 @@ func (h *ServerHandler) RestoreTask(c *gin.Context) {
 func (h *ServerHandler) PermanentDeleteTask(c *gin.Context) {
 	taskID := c.Param("id")
 	delFile := c.Query("deleteFile") == "1" || c.Query("deleteFile") == "true"
+	logger.Info("API 彻底删除下载任务", zap.String("taskId", taskID), zap.Bool("deleteLocalFile", delFile))
 	if err := h.downManager.PermanentDeleteTask(taskID, delFile); err != nil {
 		fail(c, 500, err.Error())
 		return

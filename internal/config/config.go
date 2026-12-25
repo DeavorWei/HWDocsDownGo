@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 
+	"go.uber.org/zap"
+
 	"hwdocsdown/internal/auth"
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
@@ -173,6 +175,16 @@ func UpdateConfig(repo *store.Repository, maxConcurrent, delayMs int, cookie str
 		repo.SetSetting("log_level", GlobalConfig.LogLevel)
 		logger.SetLevel(GlobalConfig.LogLevel)
 	}
+	logger.Debug("系统基础配置已持久化",
+		zap.Int("maxConcurrent", GlobalConfig.MaxConcurrent),
+		zap.Int("fileThreads", GlobalConfig.FileThreads),
+		zap.Int("crawlerThreads", GlobalConfig.CrawlerThreads),
+		zap.Int("requestDelayMs", GlobalConfig.RequestDelayMs),
+		zap.Bool("hasCustomCookie", strings.TrimSpace(cookie) != ""),
+		zap.Int("customCookieLen", len(strings.TrimSpace(cookie))),
+		zap.Bool("autoSyncCategories", autoSync),
+		zap.String("logLevel", GlobalConfig.LogLevel),
+	)
 }
 
 // UpdateExtendedSettings 更新 Phase 2 扩展配置（限速、CPU退避、自动解压、浏览器接管）
@@ -203,6 +215,14 @@ func UpdateExtendedSettings(repo *store.Repository, rateLimitKBps int, enableCPU
 
 	GlobalConfig.CustomWSOrigins = strings.TrimSpace(customWSOrigins)
 	repo.SetSetting("custom_ws_origins", GlobalConfig.CustomWSOrigins)
+	logger.Debug("系统扩展配置已持久化",
+		zap.Int("rateLimitKbps", rateLimitKBps),
+		zap.Bool("enableCpuThrottle", enableCPUThrottle),
+		zap.Bool("autoExtractZip", autoExtractZip),
+		zap.Bool("remainOriginZip", remainOriginZip),
+		zap.Bool("compatIcsLitePort", compatICSLitePort),
+		zap.String("customWsOrigins", GlobalConfig.CustomWSOrigins),
+	)
 }
 
 // SetUseICSLiteEngine 切换并持久化爬虫中心“优先使用 ICSLite 新引擎”开关

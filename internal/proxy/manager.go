@@ -10,7 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"hwdocsdown/internal/auth"
+	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
 )
 
@@ -87,6 +90,12 @@ func (m *Manager) Load() {
 	m.user = strings.TrimSpace(m.repo.GetSetting(settingProxyUser, ""))
 	m.pass = pass
 	m.mu.Unlock()
+	logger.Debug("代理配置已从数据库加载",
+		zap.String("mode", mode),
+		zap.String("url", m.url),
+		zap.Bool("hasUser", m.user != ""),
+		zap.Bool("hasPassword", pass != ""),
+	)
 }
 
 func (m *Manager) GetConfig() ProxyConfig {
@@ -137,6 +146,12 @@ func (m *Manager) Update(mode, proxyURL, user, password string, keepExistingPass
 			_ = m.repo.SetSetting(settingProxyPass, "")
 		}
 	}
+	logger.Info("代理配置已更新",
+		zap.String("mode", mode),
+		zap.String("url", proxyURL),
+		zap.Bool("hasUser", strings.TrimSpace(user) != ""),
+		zap.Bool("hasPassword", finalPass != ""),
+	)
 	return nil
 }
 
@@ -162,6 +177,7 @@ func (m *Manager) ProxyFunc(req *http.Request) (*url.URL, error) {
 		}
 		u, err := url.Parse(rawURL)
 		if err != nil {
+			logger.Warn("解析手动代理 URL 失败", zap.String("rawUrl", rawURL), zap.Error(err))
 			return nil, err
 		}
 		if user != "" {
@@ -189,11 +205,15 @@ func (m *Manager) TestProxy(ctx context.Context, testURL string) (int, int64, er
 	if err != nil {
 		return 0, 0, err
 	}
+	logger.Info("开始测试代理连通性", zap.String("testUrl", testURL), zap.String("mode", m.GetConfig().Mode))
 	start := time.Now()
 	resp, err := client.Do(req)
+	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
-		return 0, time.Since(start).Milliseconds(), err
+		logger.Warn("代理连通性测试失败", zap.String("testUrl", testURL), zap.Int64("latencyMs", latencyMs), zap.Error(err))
+		return 0, latencyMs, err
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode, time.Since(start).Milliseconds(), nil
+	logger.Info("代理连通性测试成功", zap.String("testUrl", testURL), zap.Int("status", resp.StatusCode), zap.Int64("latencyMs", latencyMs))
+	return resp.StatusCode, latencyMs, nil
 }

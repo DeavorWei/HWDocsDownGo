@@ -323,6 +323,44 @@ func (dm *DownloadManager) PermanentDeleteTask(taskID string, deleteLocalFile bo
 	return dm.repo.PermanentDeleteDownloadTask(taskID)
 }
 
+// ClearTaskRecords 一键清除下载队列记录（仅删除数据库记录并停止受影响的活跃任务，绝不删除任何本地文件）
+func (dm *DownloadManager) ClearTaskRecords(scope string) (int64, error) {
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	if normScope == "" {
+		normScope = "all"
+	}
+	switch normScope {
+	case "all", "completed", "failed", "pending", "downloading", "trash":
+	default:
+		return 0, fmt.Errorf("不支持的清除范围: %s", scope)
+	}
+
+	dm.mu.Lock()
+	deletedIDs, affected, err := dm.repo.ClearDownloadTasks(normScope)
+	if err != nil {
+		dm.mu.Unlock()
+		return 0, err
+	}
+	cancelledRunners := 0
+	for _, tid := range deletedIDs {
+		delete(dm.queuedSet, tid)
+		if runner, exists := dm.runners[tid]; exists {
+			runner.CancelSilent()
+			delete(dm.runners, tid)
+			cancelledRunners++
+		}
+	}
+	dm.mu.Unlock()
+
+	logger.Info("下载任务队列一键清除完成（仅删除记录，未删除本地文件）",
+		zap.String("scope", normScope),
+		zap.Int64("clearedRecords", affected),
+		zap.Int("cancelledActiveRunners", cancelledRunners),
+		zap.Bool("deleteLocalFiles", false),
+	)
+	return affected, nil
+}
+
 func (dm *DownloadManager) workerLoop() {
 	cfg := config.GetConfig()
 	maxWorkers := 3

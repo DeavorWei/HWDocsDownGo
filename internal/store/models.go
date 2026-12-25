@@ -97,7 +97,10 @@ type Document struct {
 	PublishTime     string    `gorm:"column:publish_time" json:"publishTime"`
 	LastUpdateTime  string    `gorm:"column:last_update_time" json:"lastUpdateTime"`
 	IsNewVersion          bool      `gorm:"column:is_new_version;index" json:"isNewVersion"`
-	HasLocalOlderVersion  bool      `gorm:"-" json:"hasLocalOlderVersion"` // 本地已存在该手册的旧版且当前这篇为新版 (仅此时前端展示新版本标签)
+	HasLocalOlderVersion  bool      `gorm:"-" json:"hasLocalOlderVersion"`                  // 本地已存在该手册的旧版且当前这篇为新版 (仅此时前端展示新版本标签)
+	IsCurrentBranchLatest bool      `gorm:"-" json:"isCurrentBranchLatest,omitempty"`       // 当前产品版本分支内是否已是最新修订（如 25.3.0 分支最新，但存在 26.1.0 更高产品版本）
+	LatestVersionHint     string    `gorm:"-" json:"latestVersionHint,omitempty"`           // 当当前文档非最新时，给出更高版本摘要提示（版本、修订号与发布日期）
+	LatestVersionNID      string    `gorm:"-" json:"latestVersionNid,omitempty"`            // 对应最新版本的文档 NID
 	IsDownloaded          int       `gorm:"column:is_downloaded;default:0;index" json:"isDownloaded"` // 0: 未下载, 1: 已下载
 	LocalPath       string    `gorm:"column:local_path" json:"localPath"`
 	CrawlTime       time.Time `gorm:"column:crawl_time" json:"crawlTime"`

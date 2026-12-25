@@ -6,8 +6,12 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 // isLocalOrigin 判断是否为合法的本地源
@@ -43,6 +47,36 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 		c.Next()
 	})
 
+	// API 分级访问日志中间件：正常 2xx 记 DEBUG，4xx 记 WARN，5xx 记 ERROR
+	r.Use(func(c *gin.Context) {
+		path := c.Request.URL.Path
+		if !strings.HasPrefix(path, "/api/") {
+			c.Next()
+			return
+		}
+		start := time.Now()
+		c.Next()
+		status := c.Writer.Status()
+		latency := time.Since(start)
+		fields := []zap.Field{
+			zap.String("method", c.Request.Method),
+			zap.String("path", path),
+			zap.String("query", c.Request.URL.RawQuery),
+			zap.Int("status", status),
+			zap.Duration("latency", latency),
+			zap.Int("respBytes", c.Writer.Size()),
+			zap.String("clientIp", c.ClientIP()),
+		}
+		switch {
+		case status >= 500:
+			logger.Error("HTTP API 服务端错误", fields...)
+		case status >= 400:
+			logger.Warn("HTTP API 客户端请求异常", fields...)
+		default:
+			logger.Debug("HTTP API 请求完成", fields...)
+		}
+	})
+
 	// API 路由组
 	apiGroup := r.Group("/api")
 	{
@@ -56,6 +90,8 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 		apiGroup.GET("/tasks", h.GetAllTasks)
 		apiGroup.GET("/tasks/trash", h.GetTrashedTasks)
 		apiGroup.GET("/tasks/export", h.ExportTasksCSV)
+		apiGroup.POST("/tasks/clear", h.ClearDownloadTasks)
+		apiGroup.DELETE("/tasks", h.ClearDownloadTasks)
 		apiGroup.POST("/tasks/:id/pause", h.PauseTask)
 		apiGroup.POST("/tasks/:id/resume", h.ResumeTask)
 		apiGroup.POST("/tasks/:id/restore", h.RestoreTask)

@@ -10,6 +10,7 @@ import (
 
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
+	"hwdocsdown/internal/version"
 )
 
 type LocalScanner struct {
@@ -59,12 +60,13 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 	allDocs := allDocsResult.Items
 	logger.Debug("加载数据库全量文档用于文件名与特征比对", zap.Int("dbDocsCount", len(allDocs)))
 
-	// 构建 Hash 索引：NID 索引、规范化文档名索引、规范化文件名索引、LibID+Version+Lang 索引、产品名+版本+文档名索引
+	// 构建 Hash 索引：NID 索引、规范化文档名索引、规范化文件名索引、LibID+Version+Lang 索引、产品名+版本+文档名索引、去版本号文档名+纯版本索引
 	nidDocMap := make(map[string]*store.Document, len(allDocs))
 	exactNameMap := make(map[string]*store.Document, len(allDocs))
 	exactFileNameMap := make(map[string]*store.Document, len(allDocs))
 	libKeyDocMap := make(map[string]*store.Document, len(allDocs))
 	prodVerDocMap := make(map[string]*store.Document, len(allDocs))
+	baseNameVerDocMap := make(map[string]*store.Document, len(allDocs))
 
 	for i := range allDocs {
 		d := &allDocs[i]
@@ -86,6 +88,16 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		if d.ProductName != "" && d.VersionName != "" && d.Name != "" {
 			key := normalizeName(d.ProductName) + "|" + normalizeName(d.VersionName) + "|" + normalizeName(d.Name)
 			prodVerDocMap[key] = d
+		}
+		if d.Name != "" && (strings.EqualFold(d.DocType, "HDX") || strings.EqualFold(d.DocType, "HWICS")) {
+			pureVer := version.NormalizeProductVersion(d.VersionName, d.Name)
+			if pureVer != "" {
+				baseKey := version.StripVersionAndFormat(d.Name, strings.ToUpper(d.DocType))
+				bKey := normalizeName(baseKey) + "|" + normalizeName(pureVer)
+				if _, exists := baseNameVerDocMap[bKey]; !exists || d.LibID != "" {
+					baseNameVerDocMap[bKey] = d
+				}
+			}
 		}
 	}
 
@@ -113,11 +125,13 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		normFileName := normalizeName(fileName)
 
 		var targetDoc *store.Document
+		matchRule := ""
 
 		// 规则 1: 检查文件名中是否包含 [NID] 或以 NID 为特征
 		for nid, d := range nidDocMap {
 			if strings.Contains(upperFileName, nid) {
 				targetDoc = d
+				matchRule = "filename_nid"
 				break
 			}
 		}
@@ -126,12 +140,16 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		if targetDoc == nil {
 			if d, ok := exactFileNameMap[normFileName]; ok {
 				targetDoc = d
+				matchRule = "exact_filename"
 			} else if d, ok := exactNameMap[normFileName]; ok {
 				targetDoc = d
+				matchRule = "exact_docname"
 			} else if d, ok := exactFileNameMap[baseWithoutExt]; ok {
 				targetDoc = d
+				matchRule = "exact_filename_noext"
 			} else if d, ok := exactNameMap[baseWithoutExt]; ok {
 				targetDoc = d
+				matchRule = "exact_docname_noext"
 			}
 		}
 
@@ -148,23 +166,44 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 			}
 			if meta, mErr := ParseLocalPackageMeta(path); mErr == nil {
 				pkgMeta = meta
+				logger.Debug("成功解析本地文档包 profile.xml",
+					zap.String("fileName", fileName),
+					zap.String("format", meta.Format),
+					zap.String("productName", meta.ProductName),
+					zap.String("productVersion", meta.ProductVersion),
+					zap.String("libId", meta.LibID),
+					zap.String("libVersion", meta.LibVersion),
+					zap.String("issueDate", meta.IssueDate),
+				)
 				// 规则 3: 若文件名未能匹配，使用 profile.xml 精确匹配数据库记录
 				if targetDoc == nil {
 					if meta.LibID != "" {
 						key := strings.ToUpper(meta.LibID + "|" + meta.LibVersion + "|" + meta.Lang)
 						if d, ok := libKeyDocMap[key]; ok {
 							targetDoc = d
+							matchRule = "profile_libid"
 						}
 					}
 					if targetDoc == nil && meta.ProductName != "" && meta.ProductVersion != "" && meta.LibName != "" {
 						key := normalizeName(meta.ProductName) + "|" + normalizeName(meta.ProductVersion) + "|" + normalizeName(meta.LibName)
 						if d, ok := prodVerDocMap[key]; ok {
 							targetDoc = d
+							matchRule = "profile_prod_ver_name"
+						}
+					}
+					// 规则 3c: 剥离版本号与格式后，用 profile.xml 的 libName + pureProductVersion 匹配网页爬取文档
+					if targetDoc == nil && meta.LibName != "" && meta.ProductVersion != "" {
+						pureVer := version.NormalizeProductVersion(meta.ProductVersion, "")
+						baseKey := version.StripVersionAndFormat(meta.LibName, strings.ToUpper(meta.Format))
+						bKey := normalizeName(baseKey) + "|" + normalizeName(pureVer)
+						if d, ok := baseNameVerDocMap[bKey]; ok {
+							targetDoc = d
+							matchRule = "profile_base_name_ver"
 						}
 					}
 				}
 			} else {
-				logger.Debug("解析本地文档包 profile.xml 失败（可能非标准包）", zap.String("path", path), zap.Error(mErr))
+				logger.Warn("解析本地文档包 profile.xml 失败（可能非标准包或损坏）", zap.String("path", path), zap.Error(mErr))
 			}
 		}
 
@@ -185,8 +224,10 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 			if _, already := matchedMap[targetDoc.NID]; !already {
 				matchedMap[targetDoc.NID] = path
 				logger.Debug("本地文件精准匹配到文档",
+					zap.String("rule", matchRule),
 					zap.String("nid", targetDoc.NID),
 					zap.String("docName", targetDoc.Name),
+					zap.String("versionName", targetDoc.VersionName),
 					zap.String("filePath", path),
 				)
 				updatedDocs = append(updatedDocs, Doc{
@@ -197,6 +238,14 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 					IsNewVersion: targetDoc.IsNewVersion,
 				})
 			}
+		} else if pkgMeta != nil {
+			logger.Debug("本地文档包未在文档中心数据库中找到匹配记录",
+				zap.String("fileName", fileName),
+				zap.String("productName", pkgMeta.ProductName),
+				zap.String("productVersion", pkgMeta.ProductVersion),
+				zap.String("libName", pkgMeta.LibName),
+				zap.String("libId", pkgMeta.LibID),
+			)
 		}
 
 		if pkgMeta != nil {

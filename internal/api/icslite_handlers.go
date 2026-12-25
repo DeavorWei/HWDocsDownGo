@@ -4,8 +4,10 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
 	"hwdocsdown/internal/crawler"
+	"hwdocsdown/internal/logger"
 )
 
 // GetICSLiteProdNames 获取全量产品名列表并支持最长公共子串模糊联想
@@ -68,19 +70,28 @@ func (h *ServerHandler) GetICSLiteDocs(c *gin.Context) {
 	productVer := c.Query("productVer")
 	lang := c.DefaultQuery("lang", "all")
 	domainType := c.DefaultQuery("domainType", "all")
+	saveFlag := c.Query("save") == "1" || c.Query("save") == "true"
+	logger.Info("API 执行 ICSLite 文档包直查",
+		zap.String("productName", productName),
+		zap.String("productVer", productVer),
+		zap.String("lang", lang),
+		zap.String("domainType", domainType),
+		zap.Bool("save", saveFlag),
+	)
 	items, err := h.icsLiteClient.FetchDocInfos(c.Request.Context(), productName, productVer, lang, domainType)
 	if err != nil {
 		fail(c, 502, err.Error())
 		return
 	}
 	var savedDocs interface{}
-	if c.Query("save") == "1" || c.Query("save") == "true" {
+	if saveFlag {
 		docs, sErr := h.icsLiteClient.SaveLibInfosToRepo(items, domainType)
 		if sErr != nil {
 			fail(c, 500, "入库失败: "+sErr.Error())
 			return
 		}
 		savedDocs = docs
+		logger.Info("API ICSLite 直查结果已入库", zap.String("productName", productName), zap.Int("savedDocs", len(docs)))
 	}
 	success(c, gin.H{
 		"items": items,

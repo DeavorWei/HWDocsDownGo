@@ -2,6 +2,7 @@ package store
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -127,5 +128,126 @@ func TestDownloadTask_StableOrderingWhileDownloading(t *testing.T) {
 	}
 	if tasks[0].ID != "task_b" || tasks[1].ID != "task_c" || tasks[2].ID != "task_a" {
 		t.Fatalf("expected order after task_a completed to be [task_b, task_c, task_a], got: %v, %v, %v", tasks[0].ID, tasks[1].ID, tasks[2].ID)
+	}
+}
+
+func TestClearDownloadTasks_Scopes(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "clear_test.db")
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer func() {
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.Close()
+		}
+	}()
+	repo := NewRepository(db)
+
+	_ = repo.CreateDownloadTask(&DownloadTask{ID: "t_done", DocNID: "N1", Status: 2})
+	_ = repo.CreateDownloadTask(&DownloadTask{ID: "t_fail", DocNID: "N2", Status: 3})
+	_ = repo.CreateDownloadTask(&DownloadTask{ID: "t_pend", DocNID: "N3", Status: 0})
+	_ = repo.CreateDownloadTask(&DownloadTask{ID: "t_trash", DocNID: "N4", Status: 2})
+	_ = repo.SoftDeleteDownloadTask("t_trash")
+
+	// 1. 仅清除已完成
+	ids, cnt, err := repo.ClearDownloadTasks("completed")
+	if err != nil || cnt != 1 || len(ids) != 1 || ids[0] != "t_done" {
+		t.Fatalf("ClearDownloadTasks(completed) got ids=%v cnt=%d err=%v", ids, cnt, err)
+	}
+
+	// 2. 清除全部活跃队列（不影响回收站）
+	_, cnt, err = repo.ClearDownloadTasks("all")
+	if err != nil || cnt != 2 {
+		t.Fatalf("ClearDownloadTasks(all) expected 2, got %d err=%v", cnt, err)
+	}
+	remaining, _ := repo.GetAllDownloadTasks()
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 active tasks after clear all, got %d", len(remaining))
+	}
+	trashed, _ := repo.GetTrashedDownloadTasks()
+	if len(trashed) != 1 {
+		t.Fatalf("expected trash intact (1), got %d", len(trashed))
+	}
+
+	// 3. 清空回收站
+	_, cnt, err = repo.ClearDownloadTasks("trash")
+	if err != nil || cnt != 1 {
+		t.Fatalf("ClearDownloadTasks(trash) expected 1, got %d err=%v", cnt, err)
+	}
+	trashed, _ = repo.GetTrashedDownloadTasks()
+	if len(trashed) != 0 {
+		t.Fatalf("expected 0 trashed tasks, got %d", len(trashed))
+	}
+
+	// 4. 非法 scope 应报错
+	if _, _, err := repo.ClearDownloadTasks("invalid_scope"); err == nil {
+		t.Fatalf("expected error for invalid scope")
+	}
+}
+
+func TestQueryDocuments_LatestVersionHintAndBranchStatus(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "version_hint_test.db")
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer func() {
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.Close()
+		}
+	}()
+	repo := NewRepository(db)
+
+	docs := []Document{
+		{
+			NID: "EDOC_2530_07", ProductID: "261968008", ProductName: "iMaster NeoSight",
+			VersionName: "25.3.0", LibID: "FZP1229S", LibVersion: "07", Lang: "zh",
+			Name: "iMaster NeoSight 产品文档 (标准版)", DocType: "HDX",
+			PublishDate: "2026-10-01", IsNewVersion: false, IsDownloaded: 0,
+		},
+		{
+			NID: "EDOC_2530_08", ProductID: "261968008", ProductName: "iMaster NeoSight",
+			VersionName: "25.3.0", LibID: "FZP1229S", LibVersion: "08", Lang: "zh",
+			Name: "iMaster NeoSight 产品文档 (标准版)", DocType: "HDX",
+			PublishDate: "2026-12-16", IsNewVersion: false, IsDownloaded: 1,
+		},
+		{
+			NID: "EDOC_2610_03", ProductID: "261968008", ProductName: "iMaster NeoSight",
+			VersionName: "26.1.0", LibID: "FZQ0930G", LibVersion: "03", Lang: "zh",
+			Name: "iMaster NeoSight 产品文档 (标准版)", DocType: "HDX",
+			PublishDate: "2026-11-30", IsNewVersion: true, IsDownloaded: 0,
+		},
+	}
+	if err := repo.UpsertDocuments(docs); err != nil {
+		t.Fatalf("UpsertDocuments failed: %v", err)
+	}
+	_ = repo.UpdateDocDownloaded("EDOC_2530_08", 1, "/tmp/neosight.hdx")
+
+	res, err := repo.QueryDocuments(DocFilterQuery{ProductID: "261968008", Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("QueryDocuments failed: %v", err)
+	}
+	byNID := make(map[string]Document)
+	for _, d := range res.Items {
+		byNID[d.NID] = d
+	}
+
+	d2530_08 := byNID["EDOC_2530_08"]
+	if !d2530_08.IsCurrentBranchLatest {
+		t.Fatalf("expected 25.3.0 rev 08 to be current branch latest")
+	}
+	if d2530_08.LatestVersionNID != "EDOC_2610_03" || !strings.Contains(d2530_08.LatestVersionHint, "26.1.0") {
+		t.Fatalf("unexpected LatestVersionHint for 25.3.0 rev 08: nid=%q hint=%q", d2530_08.LatestVersionNID, d2530_08.LatestVersionHint)
+	}
+
+	d2530_07 := byNID["EDOC_2530_07"]
+	if d2530_07.IsCurrentBranchLatest {
+		t.Fatalf("expected 25.3.0 rev 07 NOT to be current branch latest (08 exists)")
+	}
+
+	d2610 := byNID["EDOC_2610_03"]
+	if !d2610.HasLocalOlderVersion {
+		t.Fatalf("expected 26.1.0 to flag HasLocalOlderVersion=true")
 	}
 }

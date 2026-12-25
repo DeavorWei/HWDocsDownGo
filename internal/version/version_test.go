@@ -105,4 +105,23 @@ func TestStripAndExtract(t *testing.T) {
 	if got := ExtractProductVersion("CloudEngine V300R024C00&C10 手册"); got != "V300R024C00&C10" {
 		t.Fatalf("ExtractProductVersion got %q", got)
 	}
+
+	// 验证末尾两位修订号剥离后能与 ICSLite 标题对齐
+	webKey := StripVersionAndFormat("iMaster NeoSight 24.0.0 产品文档 (标准版) 05(hdx)", "HDX")
+	icsKey := StripVersionAndFormat("iMaster NeoSight 产品文档 (标准版)", "HDX")
+	if webKey != icsKey {
+		t.Fatalf("expected web and ics keys to match, got %q vs %q", webKey, icsKey)
+	}
+
+	// 验证带产品名前缀的 VersionName 归一化提取
+	if got := NormalizeProductVersion("S3700&S5700&S6700 V600R026C00", ""); got != "V600R026C00" {
+		t.Fatalf("NormalizeProductVersion got %q, want V600R026C00", got)
+	}
+	cmp := CompareDocVersion(
+		DocVersionInfo{ProductVersion: NormalizeProductVersion("S3700&S5700&S6700 V600R026C00", ""), IssueDate: "2026-12-09"},
+		DocVersionInfo{ProductVersion: NormalizeProductVersion("S3700&S5700&S6700 V600R025C10", ""), IssueDate: "2026-12-10"},
+	)
+	if cmp <= 0 {
+		t.Fatalf("expected V600R026C00 > V600R025C10 even with earlier date, got cmp=%d", cmp)
+	}
 }

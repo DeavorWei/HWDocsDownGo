@@ -630,6 +630,27 @@
                             ></span
                           >
                           <span
+                            v-if="doc.versionName"
+                            class="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/70 text-[11px] font-mono font-medium"
+                            :title="'产品版本: ' + doc.versionName"
+                          >
+                            {{ doc.versionName }}
+                          </span>
+                          <span
+                            v-if="doc.libVersion"
+                            class="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-mono"
+                            :title="'文档修订号: ' + doc.libVersion"
+                          >
+                            修订 {{ doc.libVersion }}
+                          </span>
+                          <span
+                            v-if="doc.libId"
+                            class="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-50 text-slate-500 border border-slate-200/80 text-[10px] font-mono"
+                            :title="'文档库 ID: ' + doc.libId"
+                          >
+                            {{ doc.libId }}
+                          </span>
+                          <span
                             v-if="doc.docCategory"
                             @click.stop="setDocCategoryFilter(doc.docCategory)"
                             class="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200/70 cursor-pointer text-[11px] font-medium transition"
@@ -683,7 +704,7 @@
                       <td class="px-4 py-3.5 whitespace-nowrap">
                         <div
                           v-if="doc.isDownloaded === 1"
-                          class="flex items-center space-x-1.5"
+                          class="flex flex-col items-start space-y-1"
                         >
                           <span
                             v-if="doc.isNewVersion"
@@ -695,18 +716,37 @@
                             已下载(最新)
                           </span>
                           <span
+                            v-else-if="doc.isCurrentBranchLatest"
+                            class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200 shadow-sm"
+                            :title="doc.latestVersionHint || '当前产品版本分支为最新，但存在更高产品版本'"
+                          >
+                            <i
+                              class="fa-solid fa-check text-amber-600 mr-1 text-[10px]"
+                            ></i>
+                            已下载(分支最新)
+                          </span>
+                          <span
                             v-else
                             class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-sm"
+                            :title="doc.latestVersionHint || '检测到更新版本'"
                           >
                             <i
                               class="fa-solid fa-check text-emerald-500 mr-1 text-[10px]"
                             ></i>
                             已下载(旧版)
                           </span>
+                          <span
+                            v-if="!doc.isNewVersion && doc.latestVersionHint"
+                            class="text-[10px] text-amber-700 max-w-[180px] truncate"
+                            :title="doc.latestVersionHint"
+                          >
+                            {{ doc.latestVersionHint }}
+                          </span>
                         </div>
                         <span
                           v-else
                           class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-500"
+                          :title="!doc.isNewVersion && doc.latestVersionHint ? doc.latestVersionHint : ''"
                         >
                           未下载
                         </span>
@@ -872,6 +912,15 @@
                     class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-md font-medium transition cursor-pointer"
                   >
                     <i class="fa-solid fa-file-csv mr-1"></i>导出 CSV
+                  </button>
+                  <button
+                    type="button"
+                    @click="clearDownloadTasks"
+                    :disabled="clearableTaskCount === 0"
+                    class="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-rose-700 border border-rose-200 rounded-md font-medium transition cursor-pointer"
+                    title="仅清除下载任务记录，不会删除任何本地文件"
+                  >
+                    <i class="fa-solid fa-broom mr-1"></i>{{ downloadTabFilter === 'TRASH' ? '清空回收站' : (downloadTabFilter === 'ALL' ? '一键清除' : '一键清除当前') }}
                   </button>
                   <span class="text-slate-500">下载保存目录:</span>
                   <code
@@ -1297,9 +1346,28 @@
                   <span :class="houpCertStatus.hasCert ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'" class="px-2.5 py-1 rounded-full font-semibold">
                     {{ houpCertStatus.hasCert ? '证书已签发' + (houpCertStatus.needsRenew ? '（待续期）' : '') : '未签发 mTLS 证书' }}
                   </span>
-                  <button @click="issueHOUPCert" class="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded cursor-pointer">签发证书</button>
-                  <button v-if="houpCertStatus.hasCert" @click="renewHOUPCert" class="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded cursor-pointer">续期</button>
+                  <button @click="issueHOUPCert" :disabled="houpCertLoading" class="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded cursor-pointer">
+                    <i v-if="houpCertLoading" class="fa-solid fa-spinner animate-spin mr-1"></i>{{ houpCertLoading ? '签发中...' : '签发证书' }}
+                  </button>
+                  <button v-if="houpCertStatus.hasCert" @click="renewHOUPCert" :disabled="houpCertLoading" class="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-700 rounded cursor-pointer">
+                    {{ houpCertLoading ? '处理中...' : '续期' }}
+                  </button>
                 </div>
+              </div>
+              <div v-if="houpCertStatus.hasCert" class="text-xs text-slate-600 bg-emerald-50/70 border border-emerald-200 rounded-lg px-3 py-2 flex flex-wrap gap-x-4 gap-y-1 font-mono">
+                <span>DeviceID: {{ houpCertStatus.deviceId || '-' }}</span>
+                <span v-if="houpCertStatus.subject">Subject: {{ houpCertStatus.subject }}</span>
+                <span v-if="houpCertStatus.notAfter">有效期至: {{ String(houpCertStatus.notAfter).slice(0, 10) }}</span>
+              </div>
+              <div v-if="houpCertError" class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2.5 flex items-center justify-between flex-wrap gap-2">
+                <span><i class="fa-solid fa-circle-exclamation mr-1.5"></i>{{ houpCertError }}</span>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button @click="openCookieModal('HOUP 签发 mTLS 证书需要华为账号登录态')" class="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded text-[11px] cursor-pointer">录入 Cookie</button>
+                  <button @click="activeTab = 'settings'" class="px-2 py-1 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded text-[11px] cursor-pointer">前往系统设置登录</button>
+                </div>
+              </div>
+              <div class="text-[11px] text-slate-400">
+                提示：向 HOUP 签发客户端证书需先在【系统设置】中通过华为账号登录或粘贴已登录的 support.huawei.com Cookie（RSA-4096 密钥生成约需 1~3 秒）。
               </div>
               <div class="flex gap-2">
                 <input v-model="houpKeyword" @keyup.enter="searchHOUPSuggest" placeholder="输入产品/软件关键词联想（如 CloudEngine / NetEngine）" class="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg" />
@@ -2017,6 +2085,48 @@
                         >超期清理：</span
                       >
                       自动清理保留超过 180 天的历史日志文件，保障磁盘空间。
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 实时多等级系统日志监控面板 -->
+                <div class="space-y-2 pt-2">
+                  <div class="flex items-center justify-between flex-wrap gap-2">
+                    <div class="text-xs font-semibold text-slate-700 flex items-center">
+                      <i class="fa-solid fa-terminal text-slate-500 mr-1.5"></i>
+                      实时系统日志流（按等级筛选排查）
+                    </div>
+                    <div class="flex items-center space-x-1 text-[11px]">
+                      <button
+                        v-for="lv in ['ALL', 'DEBUG', 'INFO', 'WARN', 'ERROR']"
+                        :key="lv"
+                        type="button"
+                        @click="systemLogLevelFilter = lv"
+                        :class="systemLogLevelFilter === lv ? 'bg-slate-800 text-white font-semibold' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
+                        class="px-2 py-0.5 rounded cursor-pointer"
+                      >
+                        {{ lv }}
+                      </button>
+                      <button
+                        type="button"
+                        @click="systemLogs = []"
+                        class="ml-2 px-2 py-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                  <div class="bg-slate-950 text-slate-200 p-3 rounded-xl font-mono text-[11px] h-56 overflow-y-auto custom-scrollbar space-y-1 border border-slate-800">
+                    <div v-if="filteredSystemLogs.length === 0" class="text-slate-500 italic">
+                      暂无匹配的实时系统日志（可将上方日志级别切换为 DEBUG 以捕获全链路细节，并同步落盘至 HWDDGoData/logs/log.log）...
+                    </div>
+                    <div v-for="(entry, idx) in filteredSystemLogs" :key="idx" class="leading-relaxed break-all">
+                      <span class="text-slate-500 mr-1.5">{{ entry.time }}</span>
+                      <span
+                        class="px-1 py-0.5 rounded text-[10px] font-bold mr-1.5"
+                        :class="entry.level === 'ERROR' ? 'bg-rose-900 text-rose-200' : entry.level === 'WARN' ? 'bg-amber-900 text-amber-200' : entry.level === 'DEBUG' ? 'bg-sky-900 text-sky-200' : 'bg-emerald-900 text-emerald-200'"
+                      >{{ entry.level }}</span>
+                      <span>{{ entry.msg }}</span>
                     </div>
                   </div>
                 </div>
@@ -2815,8 +2925,16 @@
           // ---------------- Phase 3: 代理、HOUP、收藏、定时任务、离线阅读 ----------------
           const proxyForm = ref({ mode: "system", url: "", user: "", password: "", hasPassword: false });
           const houpCertStatus = ref({ hasCert: false, needsRenew: false });
+          const houpCertLoading = ref(false);
+          const houpCertError = ref("");
           const houpKeyword = ref("");
           const houpResult = ref("");
+          const systemLogs = ref([]);
+          const systemLogLevelFilter = ref("ALL");
+          const filteredSystemLogs = computed(() => {
+            if (systemLogLevelFilter.value === "ALL") return systemLogs.value;
+            return systemLogs.value.filter((l) => l.level === systemLogLevelFilter.value);
+          });
           const favorites = ref([]);
           const scheduleJobs = ref([]);
           const readerLibA = ref("");
@@ -2852,14 +2970,42 @@
             } catch (e) {}
           };
           const issueHOUPCert = async () => {
-            const res = await fetch("/api/houp/cert/issue", { method: "POST" }).then((r) => r.json());
-            if (res.code === 0) { houpCertStatus.value = res.data; showToast("HOUP 证书签发成功"); }
-            else showToast(res.message || "签发失败", "error");
+            houpCertLoading.value = true;
+            houpCertError.value = "";
+            try {
+              const res = await fetch("/api/houp/cert/issue", { method: "POST" }).then((r) => r.json());
+              if (res.code === 0) {
+                houpCertStatus.value = res.data;
+                showToast("HOUP 证书签发成功");
+              } else {
+                houpCertError.value = res.message || "签发失败";
+                showToast(houpCertError.value, "error");
+              }
+            } catch (e) {
+              houpCertError.value = "请求签发证书失败: " + e.message;
+              showToast(houpCertError.value, "error");
+            } finally {
+              houpCertLoading.value = false;
+            }
           };
           const renewHOUPCert = async () => {
-            const res = await fetch("/api/houp/cert/renew", { method: "POST" }).then((r) => r.json());
-            if (res.code === 0) { houpCertStatus.value = res.data; showToast("HOUP 证书续期成功"); }
-            else showToast(res.message || "续期失败", "error");
+            houpCertLoading.value = true;
+            houpCertError.value = "";
+            try {
+              const res = await fetch("/api/houp/cert/renew", { method: "POST" }).then((r) => r.json());
+              if (res.code === 0) {
+                houpCertStatus.value = res.data;
+                showToast("HOUP 证书续期成功");
+              } else {
+                houpCertError.value = res.message || "续期失败";
+                showToast(houpCertError.value, "error");
+              }
+            } catch (e) {
+              houpCertError.value = "请求续期证书失败: " + e.message;
+              showToast(houpCertError.value, "error");
+            } finally {
+              houpCertLoading.value = false;
+            }
           };
           const searchHOUPSuggest = async () => {
             const res = await fetch(`/api/houp/suggest?keyword=${encodeURIComponent(houpKeyword.value)}`).then((r) => r.json());
@@ -3439,6 +3585,66 @@
             loadTasks();
           };
 
+          const clearableTaskCount = computed(() => {
+            if (downloadTabFilter.value === "TRASH") {
+              return trashedTasks.value.length;
+            }
+            return sortedAndFilteredDownloadTasks.value.length;
+          });
+
+          const clearDownloadTasks = async () => {
+            const scopeMap = {
+              ALL: "all",
+              DOWNLOADING: "downloading",
+              PENDING: "pending",
+              COMPLETED: "completed",
+              FAILED: "failed",
+              TRASH: "trash",
+            };
+            const scopeLabelMap = {
+              all: "全部下载任务队列记录",
+              downloading: "所有下载中的任务记录",
+              pending: "所有排队中的任务记录",
+              completed: "所有已完成的下载记录",
+              failed: "所有异常/暂停的任务记录",
+              trash: "回收站中的全部下载记录",
+            };
+            const scope = scopeMap[downloadTabFilter.value] || "all";
+            const count = clearableTaskCount.value;
+            if (count === 0) {
+              showToast("当前列表暂无可清除的下载记录");
+              return;
+            }
+            const extraHint =
+              (scope === "all" && activeDownloadCount.value > 0) || scope === "downloading" || scope === "pending"
+                ? "\n正在进行或排队中的下载任务将被停止。"
+                : "";
+            if (
+              !confirm(
+                `确认一键清除${scopeLabelMap[scope]}（共 ${count} 条）吗？\n\n注意：仅删除下载记录，不会删除本地已下载的文件。${extraHint}`,
+              )
+            ) {
+              return;
+            }
+            try {
+              const res = await fetch("/api/tasks/clear", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ scope }),
+              }).then((r) => r.json());
+              if (res.code === 0 && res.data) {
+                showToast(`已清除 ${res.data.clearedCount || 0} 条下载记录（本地文件未删除）`);
+                await loadTasks();
+                await loadTrashedTasks();
+                fetchStats();
+              } else {
+                showToast(res.message || "清除下载记录失败", "error");
+              }
+            } catch (e) {
+              showToast("清除下载记录失败: " + e.message, "error");
+            }
+          };
+
           // ---------------- 本地扫描 ----------------
           const triggerScan = async () => {
             scanning.value = true;
@@ -3850,6 +4056,16 @@
                   fetchDocCategories();
                   fetchStats();
                   loadDocuments();
+                } else if (msg.type === "SYSTEM_LOG" && msg.data) {
+                  const nowStr = new Date().toTimeString().slice(0, 8);
+                  systemLogs.value.push({
+                    time: nowStr,
+                    level: (msg.data.level || "INFO").toUpperCase(),
+                    msg: msg.data.msg || "",
+                  });
+                  if (systemLogs.value.length > 500) {
+                    systemLogs.value.shift();
+                  }
                 } else if (msg.type === "SYSTEM_SHUTDOWN") {
                   showShutdownModal.value = false;
                   isSystemTerminated.value = true;
@@ -4120,6 +4336,8 @@
             pauseTask,
             resumeTask,
             deleteTask,
+            clearableTaskCount,
+            clearDownloadTasks,
             triggerScan,
             startFullCrawl,
             startScopedCrawl,
@@ -4177,8 +4395,13 @@
             saveProxyConfig,
             testProxyConfig,
             houpCertStatus,
+            houpCertLoading,
+            houpCertError,
             houpKeyword,
             houpResult,
+            systemLogs,
+            systemLogLevelFilter,
+            filteredSystemLogs,
             issueHOUPCert,
             renewHOUPCert,
             searchHOUPSuggest,

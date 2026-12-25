@@ -66,10 +66,13 @@ func NewHandler(enqueuer TaskEnqueuer, cfg ConfigProvider) *Handler {
 func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		logger.Warn("浏览器接管 WS 握手升级失败", zap.String("origin", r.Header.Get("Origin")), zap.Error(err))
 		return
 	}
 	defer conn.Close()
 	conn.SetReadLimit(MaxWSMessageSize)
+	logger.Info("浏览器下载接管 WS 已建立连接", zap.String("origin", r.Header.Get("Origin")), zap.String("remoteAddr", r.RemoteAddr))
+	defer logger.Debug("浏览器下载接管 WS 连接已关闭", zap.String("remoteAddr", r.RemoteAddr))
 
 	var writeMu sync.Mutex
 	sendJSON := func(resp WSResponse) {
@@ -92,8 +95,10 @@ func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) DispatchMessage(raw []byte) WSResponse {
 	var msg WSMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
+		logger.Warn("收到非法浏览器接管 WS JSON 报文", zap.Error(err))
 		return WSResponse{Code: 400, Message: "无效的 JSON 报文"}
 	}
+	logger.Debug("处理浏览器接管 WS 消息", zap.String("type", msg.Type), zap.Int("rawBytes", len(raw)))
 
 	switch msg.Type {
 	case MsgSupportVersion, MsgSupportHOUPVersion, MsgSupportNCEEasyGetVer, MsgICSLiteCommonVersion:
@@ -192,6 +197,14 @@ func (h *Handler) DispatchMessage(raw []byte) WSResponse {
 		}
 		if msg.Type == MsgSupportDL && len(accepted) > 0 && h.cfg.OnOpenDownloadTab != nil {
 			h.cfg.OnOpenDownloadTab()
+		}
+		logger.Info("浏览器下载接管批次入队完成",
+			zap.String("msgType", msg.Type),
+			zap.Int("accepted", len(accepted)),
+			zap.Int("rejected", len(rejected)),
+		)
+		if len(rejected) > 0 {
+			logger.Warn("浏览器下载接管部分任务被拒绝", zap.Strings("reasons", rejected))
 		}
 		return WSResponse{
 			Type: msg.Type,

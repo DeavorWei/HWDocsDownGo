@@ -183,10 +183,15 @@ func (a *UniportalAuth) VerifyAndConsumeNonce(nonce string) bool {
 	defer a.mu.Unlock()
 	exp, ok := a.nonces[nonce]
 	if !ok {
+		logger.Warn("Uniportal 登录 Nonce 校验失败: 不存在或已被消费")
 		return false
 	}
 	delete(a.nonces, nonce)
-	return time.Now().Before(exp)
+	valid := time.Now().Before(exp)
+	if !valid {
+		logger.Warn("Uniportal 登录 Nonce 已过期")
+	}
+	return valid
 }
 
 func (a *UniportalAuth) loadFromRepo() {
@@ -352,28 +357,39 @@ func (a *UniportalAuth) ExchangeMToken(ctx context.Context, mtoken string) error
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", fmt.Sprintf("ICS Lite / %s;Windows 11;zh;enterprise;icslite_verify_version", AppVersion))
 
+	logger.Debug("开始使用 mtoken 换取 Uniportal SSO Token",
+		zap.String("tokenUrl", tokenURL),
+		zap.String("deviceId", devID),
+	)
+	start := time.Now()
 	resp, err := client.Do(req)
+	latency := time.Since(start)
 	if err != nil {
+		logger.Error("请求 Uniportal Token 交换接口失败", zap.Duration("latency", latency), zap.Error(err))
 		return fmt.Errorf("换取 SSO Token 请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
+		logger.Error("读取 Uniportal Token 响应体失败", zap.Int("status", resp.StatusCode), zap.Error(err))
 		return fmt.Errorf("读取 Token 响应失败: %w", err)
 	}
 
 	var parsed tokenExchangeResp
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		logger.Error("解析 Uniportal Token JSON 失败", zap.Int("status", resp.StatusCode), zap.Duration("latency", latency), zap.Error(err))
 		return fmt.Errorf("解析 Token 响应失败 (HTTP %d): %w", resp.StatusCode, err)
 	}
 
 	codeStr := formatCode(parsed.Code)
 	if invalidMTokenCodes[codeStr] {
+		logger.Warn("Uniportal mtoken 已失效，清空本地凭据", zap.String("code", codeStr), zap.String("message", parsed.Message))
 		a.clearCredentials()
 		return fmt.Errorf("登录态已失效 (%s)，请重新登录华为账号", codeStr)
 	}
 	if codeStr != "" && codeStr != "0" && codeStr != "200" && strings.ToLower(codeStr) != "success" && codeStr != "<nil>" {
+		logger.Warn("Uniportal Token 交换返回业务失败", zap.Int("status", resp.StatusCode), zap.String("code", codeStr), zap.String("message", parsed.Message))
 		return fmt.Errorf("换取 Token 失败 (code=%s): %s", codeStr, parsed.Message)
 	}
 

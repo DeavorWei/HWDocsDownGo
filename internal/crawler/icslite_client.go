@@ -223,13 +223,16 @@ func (c *ICSLiteClient) FetchProdNames(ctx context.Context) ([]string, error) {
 		out := make([]string, len(c.prodNamesCache))
 		copy(out, c.prodNamesCache)
 		c.cacheMu.RUnlock()
+		logger.Debug("命中 ICSLite 产品名内存缓存", zap.Int("count", len(out)))
 		return out, nil
 	}
 	c.cacheMu.RUnlock()
 
 	fullURL := c.baseURL + icsLiteProdNamesPath
+	logger.Info("开始拉取 ICSLite 全量产品名列表", zap.String("url", fullURL))
 	body, err := c.doICSLiteReq(ctx, "GET", fullURL, nil, "")
 	if err != nil {
+		logger.Error("拉取 ICSLite 全量产品名失败", zap.Error(err))
 		return nil, fmt.Errorf("获取全量产品名失败: %w", err)
 	}
 
@@ -239,14 +242,17 @@ func (c *ICSLiteClient) FetchProdNames(ctx context.Context) ([]string, error) {
 	}
 	if err := json.Unmarshal(body, &envelope); err == nil && envelope.Data != nil {
 		c.setProdNamesCache(envelope.Data)
+		logger.Info("拉取 ICSLite 全量产品名成功", zap.Int("count", len(envelope.Data)))
 		return envelope.Data, nil
 	}
 
 	var direct []string
 	if err := json.Unmarshal(body, &direct); err == nil {
 		c.setProdNamesCache(direct)
+		logger.Info("拉取 ICSLite 全量产品名成功(数组格式)", zap.Int("count", len(direct)))
 		return direct, nil
 	}
+	logger.Error("解析 ICSLite 全量产品名 JSON 失败", zap.Int("bodyBytes", len(body)))
 	return nil, fmt.Errorf("解析全量产品名 JSON 失败")
 }
 
@@ -351,8 +357,10 @@ func (c *ICSLiteClient) FetchProdVersions(ctx context.Context, prodName, prodVer
 	q.Set("domaintype", "all")
 
 	fullURL := c.baseURL + icsLiteProdVersPath + "?" + q.Encode()
+	logger.Debug("查询 ICSLite 产品版本列表", zap.String("prodName", name), zap.String("prodVer", ver))
 	body, err := c.doICSLiteReq(ctx, "GET", fullURL, nil, "")
 	if err != nil {
+		logger.Warn("查询 ICSLite 产品版本列表失败", zap.String("prodName", name), zap.String("prodVer", ver), zap.Error(err))
 		return nil, fmt.Errorf("获取产品版本列表失败: %w", err)
 	}
 	var env struct {
@@ -360,12 +368,15 @@ func (c *ICSLiteClient) FetchProdVersions(ctx context.Context, prodName, prodVer
 		Data []string    `json:"data"`
 	}
 	if err := json.Unmarshal(body, &env); err == nil && env.Data != nil {
+		logger.Debug("获取 ICSLite 产品版本列表成功", zap.String("prodName", name), zap.Int("versionCount", len(env.Data)))
 		return env.Data, nil
 	}
 	var direct []string
 	if err := json.Unmarshal(body, &direct); err == nil {
+		logger.Debug("获取 ICSLite 产品版本列表成功(数组格式)", zap.String("prodName", name), zap.Int("versionCount", len(direct)))
 		return direct, nil
 	}
+	logger.Warn("解析 ICSLite 产品版本列表 JSON 失败", zap.String("prodName", name), zap.Int("bodyBytes", len(body)))
 	return nil, fmt.Errorf("解析产品版本列表 JSON 失败")
 }
 
@@ -378,8 +389,15 @@ func (c *ICSLiteClient) FetchDocInfos(ctx context.Context, prodName, prodVer, la
 	q.Set("domaintype", normalizeDomain(domainType))
 
 	fullURL := c.baseURL + icsLiteDocInfosPath + "?" + q.Encode()
+	logger.Debug("查询 ICSLite 文档包列表",
+		zap.String("prodName", strings.TrimSpace(prodName)),
+		zap.String("prodVer", strings.TrimSpace(prodVer)),
+		zap.String("lang", normalizeLang(lang)),
+		zap.String("domainType", normalizeDomain(domainType)),
+	)
 	body, err := c.doICSLiteReq(ctx, "GET", fullURL, nil, "")
 	if err != nil {
+		logger.Warn("查询 ICSLite 文档包列表失败", zap.String("prodName", prodName), zap.Error(err))
 		return nil, fmt.Errorf("获取 ICSLite 文档包列表失败: %w", err)
 	}
 
@@ -391,6 +409,7 @@ func (c *ICSLiteClient) FetchDocInfos(ctx context.Context, prodName, prodVer, la
 		for i := range env.Data {
 			normalizeLibInfoPlace(&env.Data[i])
 		}
+		logger.Debug("获取 ICSLite 文档包列表成功", zap.String("prodName", prodName), zap.Int("count", len(env.Data)))
 		return env.Data, nil
 	}
 
@@ -795,42 +814,44 @@ func (c *ICSLiteClient) SaveLibInfosForProduct(items []ICSLiteLibInfo, prod stor
 		}
 	}
 
-	// 按系列用官方版本引擎标记最新
+	// 按系列（含语言隔离）用官方版本引擎标记最新
 	groups := make(map[string][]*store.Document)
 	for i := range docs {
-		key := docs[i].ProductName + "::" + version.StripVersionAndFormat(docs[i].Name, docs[i].DocType)
+		key := docs[i].ProductName + "::" + strings.ToLower(strings.TrimSpace(docs[i].Lang)) + "::" + version.StripVersionAndFormat(docs[i].Name, docs[i].DocType)
 		groups[key] = append(groups[key], &docs[i])
 	}
-	for _, g := range groups {
+	toVerInfo := func(d *store.Document) version.DocVersionInfo {
+		return version.DocVersionInfo{
+			LibName:        d.Name,
+			LibID:          d.LibID,
+			ProductVersion: version.NormalizeProductVersion(d.VersionName, d.Name),
+			LibVersion:     d.LibVersion,
+			IssueDate:      d.PublishDate,
+			PublishTime:    d.PublishTime,
+		}
+	}
+	for groupKey, g := range groups {
 		if len(g) == 1 {
 			g[0].IsNewVersion = true
 			continue
 		}
-		bestIdx := 0
+		bestInfo := toVerInfo(g[0])
 		for i := 1; i < len(g); i++ {
-			a := version.DocVersionInfo{
-				LibName:        g[i].Name,
-				LibID:          g[i].LibID,
-				ProductVersion: g[i].VersionName,
-				LibVersion:     g[i].LibVersion,
-				IssueDate:      g[i].PublishDate,
-				PublishTime:    g[i].PublishTime,
-			}
-			b := version.DocVersionInfo{
-				LibName:        g[bestIdx].Name,
-				LibID:          g[bestIdx].LibID,
-				ProductVersion: g[bestIdx].VersionName,
-				LibVersion:     g[bestIdx].LibVersion,
-				IssueDate:      g[bestIdx].PublishDate,
-				PublishTime:    g[bestIdx].PublishTime,
-			}
-			if version.CompareDocVersion(a, b) > 0 {
-				bestIdx = i
+			cur := toVerInfo(g[i])
+			if version.CompareDocVersion(cur, bestInfo) > 0 {
+				bestInfo = cur
 			}
 		}
-		for i, doc := range g {
-			doc.IsNewVersion = (i == bestIdx)
+		for _, doc := range g {
+			doc.IsNewVersion = (version.CompareDocVersion(toVerInfo(doc), bestInfo) == 0)
 		}
+		logger.Debug("ICSLite 文档分组版本裁决完成",
+			zap.String("groupKey", groupKey),
+			zap.Int("groupSize", len(g)),
+			zap.String("latestVersion", bestInfo.ProductVersion),
+			zap.String("latestLibVersion", bestInfo.LibVersion),
+			zap.String("latestIssueDate", bestInfo.IssueDate),
+		)
 	}
 
 	if c.repo != nil {
@@ -853,6 +874,10 @@ func (c *ICSLiteClient) FetchDocInfosForProduct(ctx context.Context, prod store.
 		return nil, nil, ctx.Err()
 	}
 	candidates := ResolveICSLiteCandidates(prod.Name, allNames)
+	logger.Debug("解析 ICSLite 候选产品名",
+		zap.String("product", prod.Name),
+		zap.Strings("candidates", candidates),
+	)
 	var merged []ICSLiteLibInfo
 	var matched []string
 	var lastErr error

@@ -411,7 +411,9 @@ func (r *Repository) QueryDocuments(q DocFilterQuery) (*DocFilterResult, error) 
 	}, nil
 }
 
-// fillHasLocalOlderVersion 针对当前页文档集合，计算并打标是否存在同产品同系列本地已下载的历史旧版本
+// fillHasLocalOlderVersion 针对当前页文档集合：
+// 1. 为最新版本打标本地是否存在同系列历史旧版 (HasLocalOlderVersion)
+// 2. 为非最新版本填充更高版本摘要提示 (LatestVersionHint / LatestVersionNID / IsCurrentBranchLatest)，避免日期更新但产品版本号较低时引起误解
 func (r *Repository) fillHasLocalOlderVersion(docs []Document) {
 	if len(docs) == 0 {
 		return
@@ -419,41 +421,170 @@ func (r *Repository) fillHasLocalOlderVersion(docs []Document) {
 
 	var productIDs []string
 	pidSet := make(map[string]bool)
+	var oldDocNames []string
+	oldNameSet := make(map[string]bool)
+	var oldVersions []string
+	oldVerSet := make(map[string]bool)
 	for _, d := range docs {
-		if d.IsNewVersion && d.ProductID != "" && !pidSet[d.ProductID] {
+		if d.ProductID != "" && !pidSet[d.ProductID] {
 			pidSet[d.ProductID] = true
 			productIDs = append(productIDs, d.ProductID)
 		}
+		if !d.IsNewVersion {
+			if d.Name != "" && !oldNameSet[d.Name] {
+				oldNameSet[d.Name] = true
+				oldDocNames = append(oldDocNames, d.Name)
+			}
+			if d.VersionName != "" && !oldVerSet[d.VersionName] {
+				oldVerSet[d.VersionName] = true
+				oldVersions = append(oldVersions, d.VersionName)
+			}
+		}
 	}
 
-	if len(productIDs) == 0 {
-		return
+	var siblingDocs []Document
+	if len(productIDs) > 0 {
+		q := r.db.Model(&Document{}).
+			Select("nid, product_id, product_name, version_name, lib_id, lib_version, lang, name, doc_type, publish_date, publish_time, is_new_version, is_downloaded")
+		if len(oldVersions) > 0 {
+			q = q.Where("product_id IN ? AND (is_downloaded = 1 OR is_new_version = 1 OR version_name IN ?)", productIDs, oldVersions)
+		} else {
+			q = q.Where("product_id IN ? AND (is_downloaded = 1 OR is_new_version = 1)", productIDs)
+		}
+		q.Find(&siblingDocs)
 	}
 
-	var downloadedDocs []Document
-	r.db.Model(&Document{}).
-		Where("product_id IN ? AND is_downloaded = 1", productIDs).
-		Select("nid, product_id, name, doc_type, publish_date, publish_time").
-		Find(&downloadedDocs)
+	// 跨产品 ID 同名手册补充检索（如 S1700/S3700 共用文档包但归属不同 product_id）
+	seenNID := make(map[string]bool, len(siblingDocs))
+	for _, sd := range siblingDocs {
+		seenNID[sd.NID] = true
+	}
+	if len(oldDocNames) > 0 {
+		var crossDocs []Document
+		r.db.Model(&Document{}).
+			Where("name IN ? AND is_new_version = 1", oldDocNames).
+			Select("nid, product_id, product_name, version_name, lib_id, lib_version, lang, name, doc_type, publish_date, publish_time, is_new_version, is_downloaded").
+			Find(&crossDocs)
+		for _, cd := range crossDocs {
+			if !seenNID[cd.NID] {
+				seenNID[cd.NID] = true
+				siblingDocs = append(siblingDocs, cd)
+			}
+		}
+	}
 
-	// 分组存储已下载旧版本的最高发布时间与集合
 	downloadedGroupMap := make(map[string][]Document)
-	for _, dd := range downloadedDocs {
-		gKey := dd.ProductID + "::" + calcBaseGroupKey(dd.Name, dd.DocType)
-		downloadedGroupMap[gKey] = append(downloadedGroupMap[gKey], dd)
+	latestByProdGroup := make(map[string][]Document)
+	latestByNameGroup := make(map[string][]Document)
+	allByProdGroup := make(map[string][]Document)
+
+	for _, sd := range siblingDocs {
+		baseKey := calcBaseGroupKey(sd.Name, sd.DocType)
+		pKey := sd.ProductID + "::" + baseKey
+		allByProdGroup[pKey] = append(allByProdGroup[pKey], sd)
+		if sd.IsDownloaded == 1 {
+			downloadedGroupMap[pKey] = append(downloadedGroupMap[pKey], sd)
+		}
+		if sd.IsNewVersion {
+			latestByProdGroup[pKey] = append(latestByProdGroup[pKey], sd)
+			latestByNameGroup[baseKey] = append(latestByNameGroup[baseKey], sd)
+		}
+	}
+
+	toVerInfo := func(d Document) version.DocVersionInfo {
+		return version.DocVersionInfo{
+			LibName:        d.Name,
+			LibID:          d.LibID,
+			ProductVersion: version.NormalizeProductVersion(d.VersionName, d.Name),
+			LibVersion:     d.LibVersion,
+			IssueDate:      d.PublishDate,
+			PublishTime:    d.PublishTime,
+		}
 	}
 
 	for i := range docs {
+		baseKey := calcBaseGroupKey(docs[i].Name, docs[i].DocType)
+		pKey := docs[i].ProductID + "::" + baseKey
+
 		if docs[i].IsNewVersion {
-			gKey := docs[i].ProductID + "::" + calcBaseGroupKey(docs[i].Name, docs[i].DocType)
-			if dlist, ok := downloadedGroupMap[gKey]; ok {
+			if dlist, ok := downloadedGroupMap[pKey]; ok {
 				for _, dl := range dlist {
-					// 存在已下载记录且 NID 不同（或已下载记录的发布时间早于当前文档），表明本地存在旧版
 					if dl.NID != docs[i].NID || (dl.PublishDate != "" && dl.PublishDate < docs[i].PublishDate) {
 						docs[i].HasLocalOlderVersion = true
 						break
 					}
 				}
+			}
+			continue
+		}
+
+		// 非最新版本：查找同系列（同语言优先）中版本最高的候选文档，用于向前端解释为何标记为旧版
+		candidates := latestByProdGroup[pKey]
+		if len(candidates) == 0 {
+			candidates = latestByNameGroup[baseKey]
+		}
+		curInfo := toVerInfo(docs[i])
+		var best *Document
+		var bestInfo version.DocVersionInfo
+		for idx := range candidates {
+			cand := candidates[idx]
+			if cand.NID == docs[i].NID {
+				continue
+			}
+			if docs[i].Lang != "" && cand.Lang != "" && !strings.EqualFold(docs[i].Lang, cand.Lang) {
+				continue
+			}
+			cInfo := toVerInfo(cand)
+			if version.CompareDocVersion(cInfo, curInfo) > 0 {
+				if best == nil || version.CompareDocVersion(cInfo, bestInfo) > 0 {
+					cCopy := cand
+					best = &cCopy
+					bestInfo = cInfo
+				}
+			}
+		}
+		if best != nil {
+			docs[i].LatestVersionNID = best.NID
+			curVer := curInfo.ProductVersion
+			bestVer := bestInfo.ProductVersion
+			sameBranch := curVer != "" && bestVer != "" && strings.EqualFold(curVer, bestVer)
+			if !sameBranch && curVer != "" && bestVer != "" {
+				// 更高产品版本（如 26.1.0 > 25.3.0）：确认在当前分支内是否存在更新修订
+				docs[i].IsCurrentBranchLatest = true
+				for idx := range allByProdGroup[pKey] {
+					cand := allByProdGroup[pKey][idx]
+					if cand.NID == docs[i].NID {
+						continue
+					}
+					if docs[i].Lang != "" && cand.Lang != "" && !strings.EqualFold(docs[i].Lang, cand.Lang) {
+						continue
+					}
+					cInfo := toVerInfo(cand)
+					if strings.EqualFold(cInfo.ProductVersion, curVer) && version.CompareDocVersion(cInfo, curInfo) > 0 {
+						docs[i].IsCurrentBranchLatest = false
+						break
+					}
+				}
+			}
+
+			var parts []string
+			if bestVer != "" {
+				parts = append(parts, bestVer)
+			}
+			if best.LibVersion != "" {
+				parts = append(parts, "修订"+best.LibVersion)
+			}
+			if best.PublishDate != "" {
+				parts = append(parts, best.PublishDate)
+			}
+			prefix := "存在更高产品版本"
+			if sameBranch {
+				prefix = "同版本存在新修订"
+			}
+			if len(parts) > 0 {
+				docs[i].LatestVersionHint = prefix + ": " + strings.Join(parts, " · ")
+			} else {
+				docs[i].LatestVersionHint = prefix + ": " + best.NID
 			}
 		}
 	}
@@ -744,6 +875,61 @@ func (r *Repository) RestoreDownloadTask(id string) error {
 // PermanentDeleteDownloadTask 永久删除下载任务记录
 func (r *Repository) PermanentDeleteDownloadTask(id string) error {
 	return r.db.Where("id = ?", id).Delete(&DownloadTask{}).Error
+}
+
+// ClearDownloadTasks 按范围一键清空下载任务记录（仅删除数据库记录，绝不删除本地文件）
+// 支持 scope: all(默认，清空队列全部非回收站记录) | completed | failed | pending | downloading | trash
+func (r *Repository) ClearDownloadTasks(scope string) ([]string, int64, error) {
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	if normScope == "" {
+		normScope = "all"
+	}
+
+	var deletedIDs []string
+	var affected int64
+
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		q := tx.Model(&DownloadTask{})
+		switch normScope {
+		case "all":
+			q = q.Where("deleted_at_soft IS NULL")
+		case "completed":
+			q = q.Where("deleted_at_soft IS NULL AND status = ?", 2)
+		case "failed":
+			q = q.Where("deleted_at_soft IS NULL AND status IN ?", []int{3, 4})
+		case "pending":
+			q = q.Where("deleted_at_soft IS NULL AND status = ?", 0)
+		case "downloading":
+			q = q.Where("deleted_at_soft IS NULL AND status = ?", 1)
+		case "trash":
+			q = q.Where("deleted_at_soft IS NOT NULL")
+		default:
+			return gorm.ErrInvalidData
+		}
+
+		if err := q.Pluck("id", &deletedIDs).Error; err != nil {
+			return err
+		}
+		if len(deletedIDs) == 0 {
+			return nil
+		}
+
+		res := tx.Where("id IN ?", deletedIDs).Delete(&DownloadTask{})
+		if res.Error != nil {
+			return res.Error
+		}
+		affected = res.RowsAffected
+		return nil
+	})
+	if err != nil {
+		logger.Error("清空下载任务记录失败", zap.String("scope", normScope), zap.Error(err))
+		return nil, 0, err
+	}
+	logger.Info("已清空下载任务数据库记录（本地文件保持不变）",
+		zap.String("scope", normScope),
+		zap.Int64("clearedCount", affected),
+	)
+	return deletedIDs, affected, nil
 }
 
 // FindDuplicateDownloadTask 检索是否已有同名或同直链的未删除任务

@@ -39,6 +39,7 @@ type DownloadTaskRunner struct {
 	smoother          *SpeedSmoother
 	ctx               context.Context
 	cancel            context.CancelFunc
+	suppressEvents    atomic.Bool
 	onProgress        func(event ProgressEvent)
 	downloadDir       string
 }
@@ -77,6 +78,12 @@ func (r *DownloadTaskRunner) SetRuntimeExtras(
 }
 
 func (r *DownloadTaskRunner) Cancel() {
+	r.cancel()
+}
+
+// CancelSilent 静默取消任务（用于清除/删除任务记录场景，不再回写数据库或广播暂停事件）
+func (r *DownloadTaskRunner) CancelSilent() {
+	r.suppressEvents.Store(true)
 	r.cancel()
 }
 
@@ -174,8 +181,16 @@ func (r *DownloadTaskRunner) Run() error {
 	// 3. 若线程数大于 1，探测服务器是否支持 Range 分片并发
 	if fileThreads > 1 {
 		totalBytes, supportsRange := r.probeRangeSupport(downloadURL)
+		logger.Debug("完成下载源 Range 分片探测",
+			zap.String("taskId", r.task.ID),
+			zap.String("docName", r.task.DocName),
+			zap.Bool("supportsRange", supportsRange),
+			zap.Int64("totalBytes", totalBytes),
+			zap.Int("configThreads", fileThreads),
+		)
 		if supportsRange && totalBytes >= int64(fileThreads)*64*1024 {
 			logger.Info("启动单文件多线程加速下载",
+				zap.String("taskId", r.task.ID),
 				zap.String("docName", r.task.DocName),
 				zap.Int("threads", fileThreads),
 				zap.Int64("totalBytes", totalBytes),
@@ -183,13 +198,19 @@ func (r *DownloadTaskRunner) Run() error {
 			err := r.downloadMultiThread(downloadURL, tempPath, finalPath, totalBytes, fileThreads)
 			if err != nil && r.ctx.Err() == nil && ClassifyDownloadSource(downloadURL, "") == "houp" {
 				if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
-					logger.Warn("HOUP 节点下载失败，自动回退官网下载直链", zap.String("fallback", fbURL))
+					logger.Warn("HOUP 节点下载失败，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
 					return r.downloadSingleThread(fbURL, tempPath, finalPath)
 				}
 			}
 			return err
 		}
 	}
+
+	logger.Info("启动单流下载任务",
+		zap.String("taskId", r.task.ID),
+		zap.String("docName", r.task.DocName),
+		zap.String("sourceType", r.task.SourceType),
+	)
 
 	// 4. 默认或单线程下载（HOUP 节点网络错误自动回退官网下载链接）
 	err := r.downloadSingleThread(downloadURL, tempPath, finalPath)
@@ -692,6 +713,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		r.task.SHA256 = actualSHA
 		r.task.VerifyStatus = "verified"
 		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, "", "", actualSHA, "verified")
+		logger.Info("文件 SHA-256 完整性校验通过", zap.String("taskId", r.task.ID), zap.String("sha256", actualSHA))
 	}
 
 	// 重命名为正式文件并清理续传元数据
@@ -776,6 +798,12 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 		r.task.ErrorCode = hdrMeta.ErrInfo.ErrCode
 		r.task.RedirectURL = hdrMeta.ErrInfo.RedirectURL
 		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+		logger.Warn("下载响应头返回官方诊断错误码",
+			zap.String("taskId", r.task.ID),
+			zap.String("errCode", hdrMeta.ErrInfo.ErrCode),
+			zap.String("message", hdrMeta.ErrInfo.Message),
+			zap.String("redirectUrl", hdrMeta.ErrInfo.RedirectURL),
+		)
 		r.fail(hdrMeta.ErrInfo.Message)
 		return fmt.Errorf("%s (code=%s)", hdrMeta.ErrInfo.Message, hdrMeta.ErrInfo.ErrCode)
 	}
@@ -926,6 +954,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 		r.task.SHA256 = actualSHA
 		r.task.VerifyStatus = "verified"
 		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, "", "", actualSHA, "verified")
+		logger.Info("文件 SHA-256 完整性校验通过", zap.String("taskId", r.task.ID), zap.String("sha256", actualSHA))
 	}
 
 	// 重命名为正式文件
@@ -978,6 +1007,9 @@ func (r *DownloadTaskRunner) maybeAutoExtract(finalPath string) {
 }
 
 func (r *DownloadTaskRunner) notifyProgress(speedKBps float64) {
+	if r.suppressEvents.Load() {
+		return
+	}
 	var progress float64
 	var speedStr string
 

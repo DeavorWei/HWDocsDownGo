@@ -155,6 +155,17 @@ func success(c *gin.Context, data interface{}) {
 }
 
 func fail(c *gin.Context, code int, msg string) {
+	fields := []zap.Field{
+		zap.String("method", c.Request.Method),
+		zap.String("path", c.Request.URL.Path),
+		zap.Int("bizCode", code),
+		zap.String("message", msg),
+	}
+	if code >= 500 {
+		logger.Error("API 业务处理失败", fields...)
+	} else {
+		logger.Warn("API 请求参数或状态拒绝", fields...)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code":    code,
 		"message": msg,
@@ -329,10 +340,38 @@ func (h *ServerHandler) DeleteTask(c *gin.Context) {
 	taskID := c.Param("id")
 	logger.Info("API 触发移入回收站下载任务", zap.String("taskId", taskID))
 	if err := h.downManager.SoftDeleteTask(taskID); err != nil {
+		logger.Error("API 移入回收站失败", zap.String("taskId", taskID), zap.Error(err))
 		fail(c, 500, err.Error())
 		return
 	}
 	success(c, true)
+}
+
+// ClearDownloadTasks 一键清除下载任务记录（只删除数据库记录，绝不删除本地文件）
+func (h *ServerHandler) ClearDownloadTasks(c *gin.Context) {
+	scope := strings.TrimSpace(c.Query("scope"))
+	if scope == "" && c.Request.ContentLength > 0 {
+		var req struct {
+			Scope string `json:"scope"`
+		}
+		_ = c.ShouldBindJSON(&req)
+		scope = strings.TrimSpace(req.Scope)
+	}
+	if scope == "" {
+		scope = "all"
+	}
+
+	logger.Info("API 接收到一键清除下载任务记录请求（不删除本地文件）", zap.String("scope", scope))
+	cleared, err := h.downManager.ClearTaskRecords(scope)
+	if err != nil {
+		logger.Warn("API 一键清除下载任务记录失败", zap.String("scope", scope), zap.Error(err))
+		fail(c, 400, err.Error())
+		return
+	}
+	success(c, gin.H{
+		"scope":        scope,
+		"clearedCount": cleared,
+	})
 }
 
 // TriggerLocalScan 触发本地扫描与自动打标
