@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,9 +24,14 @@ import (
 	"hwdocsdown/internal/config"
 	"hwdocsdown/internal/crawler"
 	"hwdocsdown/internal/downloader"
+	"hwdocsdown/internal/houp"
 	"hwdocsdown/internal/logger"
+	"hwdocsdown/internal/proxy"
+	"hwdocsdown/internal/reader"
 	"hwdocsdown/internal/scanner"
+	"hwdocsdown/internal/schedule"
 	"hwdocsdown/internal/store"
+	"hwdocsdown/internal/verify"
 	"hwdocsdown/web"
 )
 
@@ -106,19 +113,46 @@ func main() {
 		zap.Bool("autoSyncCategories", cfg.AutoSyncCategories),
 	)
 
-	// 4. 初始化爬虫引擎、认证、下载与浏览器接管模块
+	// 4. 初始化代理、认证、HOUP、验签、爬虫、下载与浏览器接管模块
 	appCtx, appCancel := context.WithCancel(context.Background())
+	proxyMgr := proxy.NewManager(repo)
+
 	uniportalAuth := auth.NewUniportalAuth(repo)
+	uniportalAuth.SetHTTPClient(&http.Client{
+		Timeout:   20 * time.Second,
+		Transport: &http.Transport{Proxy: proxy.GlobalProxyFunc},
+	})
 	uniportalAuth.StartAutoRefresher(appCtx)
 
 	httpClient := crawler.NewHttpClient()
+	httpClient.SetProxyFunc(proxy.GlobalProxyFunc)
 	httpClient.SetAuthProvider(uniportalAuth)
 	catCrawler := crawler.NewCategoryCrawler(httpClient, repo)
 	docCrawler := crawler.NewDocCrawler(httpClient, repo)
 	icsLiteClient := crawler.NewICSLiteClient(httpClient, repo)
 	crawlerEngine := crawler.NewCrawlerEngine(catCrawler, docCrawler, repo)
+
+	houpCertMgr := houp.NewCertManager(repo, uniportalAuth.GetStatus().DeviceID)
+	houpCertMgr.SetHTTPClient(&http.Client{
+		Timeout:   30 * time.Second,
+		Transport: &http.Transport{Proxy: proxy.GlobalProxyFunc},
+	})
+	houpClient := houp.NewClient(houpCertMgr, uniportalAuth)
+
+	dataRootDir := filepath.Dir(cfg.DBPath)
+	verifier := verify.NewVerifier(filepath.Join(dataRootDir, "verify"))
+	readerMgr := reader.NewReaderManager(repo)
+	scheduler := schedule.NewScheduler(repo, icsLiteClient, verifier.CRL, filepath.Join(dataRootDir, "backups"))
+	scheduler.Start(appCtx)
+
 	downManager := downloader.NewDownloadManager(repo, docCrawler)
 	downManager.SetAuthProvider(uniportalAuth)
+	downManager.SetTLSConfigProvider(func(host string) *tls.Config {
+		if strings.Contains(host, "houp.huawei.com") {
+			return houpCertMgr.GetTLSConfig()
+		}
+		return nil
+	})
 	localScanner := scanner.NewLocalScanner(repo)
 	downManager.SetOnExtractComplete(func(dir string) {
 		logger.SafeGo("post-extract-scan", func() {
@@ -150,6 +184,7 @@ func main() {
 	}
 	offlineQueue := browserdl.NewOfflineQueueClient(httpClient)
 	handler.SetPhase2Components(uniportalAuth, browserHandler, compatServer, offlineQueue)
+	handler.SetPhase3Components(proxyMgr, houpCertMgr, houpClient, verifier, scheduler, readerMgr)
 
 	staticFS := web.GetStaticFS()
 	router := api.SetupRouter(handler, staticFS)
@@ -212,15 +247,19 @@ func main() {
 		logger.Warn("HTTP 服务关闭超时", zap.Error(err))
 	}
 
-	// 10.1b 停止 51299 兼容服务与后台认证续期
+	// 10.1b 停止 51299 兼容服务、调度器与后台认证续期
 	_ = compatServer.Stop(shutdownCtx)
 	appCancel()
+	scheduler.Stop()
 
 	// 10.2 停止爬虫任务（保留暂停断点，便于下次启动继续）
 	crawlerEngine.StopForShutdown()
 
 	// 10.3 终止所有下载任务并落盘
 	downManager.StopAll()
+
+	// 10.3b 释放离线阅读 ZIP 句柄池
+	readerMgr.CloseAll()
 
 	// 10.4 关闭 SQLite 连接
 	if sqlDB, err := db.DB(); err == nil {

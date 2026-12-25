@@ -121,6 +121,30 @@
           </button>
 
           <button
+            @click="activeTab = 'houp'"
+            :class="activeTab === 'houp' ? 'bg-red-600 text-white font-medium shadow-md shadow-red-600/20' : 'hover:bg-slate-800 text-slate-300'"
+            class="w-full flex items-center px-3 py-2.5 rounded-lg text-sm transition-all duration-150 group"
+          >
+            <i
+              class="fa-solid fa-cubes w-5 text-center mr-3"
+              :class="activeTab === 'houp' ? 'text-white' : 'text-slate-400 group-hover:text-white'"
+            ></i>
+            <span>找软件 (HOUP)</span>
+          </button>
+
+          <button
+            @click="activeTab = 'reader'; loadLocalLibraries()"
+            :class="activeTab === 'reader' ? 'bg-red-600 text-white font-medium shadow-md shadow-red-600/20' : 'hover:bg-slate-800 text-slate-300'"
+            class="w-full flex items-center px-3 py-2.5 rounded-lg text-sm transition-all duration-150 group"
+          >
+            <i
+              class="fa-solid fa-book-open w-5 text-center mr-3"
+              :class="activeTab === 'reader' ? 'text-white' : 'text-slate-400 group-hover:text-white'"
+            ></i>
+            <span>离线阅读 & 对比</span>
+          </button>
+
+          <button
             @click="activeTab = 'downloads'"
             :class="activeTab === 'downloads' ? 'bg-red-600 text-white font-medium shadow-md shadow-red-600/20' : 'hover:bg-slate-800 text-slate-300'"
             class="w-full flex items-center px-3 py-2.5 rounded-lg text-sm transition-all duration-150 group"
@@ -700,6 +724,15 @@
                         </button>
 
                         <button
+                          @click="toggleFavorite(doc)"
+                          :title="isFavorite(doc.nid) ? '取消收藏' : '收藏并订阅更新'"
+                          class="p-1.5 rounded transition cursor-pointer"
+                          :class="isFavorite(doc.nid) ? 'text-amber-500 hover:bg-amber-50' : 'text-slate-400 hover:text-amber-500 hover:bg-amber-50'"
+                        >
+                          <i :class="isFavorite(doc.nid) ? 'fa-solid fa-star' : 'fa-regular fa-star'"></i>
+                        </button>
+
+                        <button
                           @click="startDownloadSingle(doc)"
                           :class="doc.isDownloaded === 1 ? 'bg-slate-100 text-slate-600 hover:bg-slate-200' : 'bg-red-600 text-white hover:bg-red-700 shadow-sm shadow-red-500/20'"
                           class="px-3 py-1 rounded-md text-xs font-medium inline-flex items-center transition cursor-pointer"
@@ -1248,6 +1281,83 @@
               </div>
               <div v-else class="text-xs text-slate-400 bg-slate-50 p-6 rounded-lg text-center">
                 输入产品名称并点击【查询并入库】直接拉取官方 HDX/HWICS 文档包与直链。
+              </div>
+            </div>
+          </div>
+
+          <!-- =================== TAB: 找软件 (HOUP) =================== -->
+          <div v-if="activeTab === 'houp'" class="space-y-4">
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 space-y-4">
+              <div class="flex items-center justify-between flex-wrap gap-3">
+                <h3 class="text-base font-bold text-slate-800 flex items-center">
+                  <i class="fa-solid fa-cubes text-indigo-600 mr-2"></i>
+                  HOUP 软件包检索与 mTLS 证书状态
+                </h3>
+                <div class="flex items-center gap-2 text-xs">
+                  <span :class="houpCertStatus.hasCert ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'" class="px-2.5 py-1 rounded-full font-semibold">
+                    {{ houpCertStatus.hasCert ? '证书已签发' + (houpCertStatus.needsRenew ? '（待续期）' : '') : '未签发 mTLS 证书' }}
+                  </span>
+                  <button @click="issueHOUPCert" class="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded cursor-pointer">签发证书</button>
+                  <button v-if="houpCertStatus.hasCert" @click="renewHOUPCert" class="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded cursor-pointer">续期</button>
+                </div>
+              </div>
+              <div class="flex gap-2">
+                <input v-model="houpKeyword" @keyup.enter="searchHOUPSuggest" placeholder="输入产品/软件关键词联想（如 CloudEngine / NetEngine）" class="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg" />
+                <button @click="searchHOUPSuggest" class="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-sm rounded-lg cursor-pointer">搜索</button>
+              </div>
+              <pre v-if="houpResult" class="text-xs bg-slate-900 text-slate-100 p-4 rounded-lg overflow-auto max-h-96">{{ houpResult }}</pre>
+              <div v-else class="text-xs text-slate-400 bg-slate-50 p-6 rounded-lg text-center">
+                可在此签发/续期 HOUP RSA-4096 mTLS 客户端证书并检索软件列表。
+              </div>
+            </div>
+          </div>
+
+          <!-- =================== TAB: 离线阅读 & TOC 对比 =================== -->
+          <div v-if="activeTab === 'reader'" class="space-y-4">
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
+              <div class="flex flex-wrap items-center gap-3 text-xs">
+                <select v-model="readerLibA" @change="loadReaderTOC" class="px-3 py-1.5 border border-slate-300 rounded-lg min-w-[240px]">
+                  <option value="">选择本地 HDX/HWICS 文档库...</option>
+                  <option v-for="lib in localLibraries" :key="lib.id" :value="lib.id">{{ lib.fileName }} ({{ lib.format }})</option>
+                </select>
+                <select v-model="readerLibB" class="px-3 py-1.5 border border-slate-300 rounded-lg min-w-[240px]">
+                  <option value="">可选：选择另一版本用于 TOC 对比</option>
+                  <option v-for="lib in localLibraries" :key="lib.id" :value="lib.id">{{ lib.fileName }} ({{ lib.productVersion }})</option>
+                </select>
+                <button @click="runTOCDiff" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg cursor-pointer">目录对比</button>
+              </div>
+              <div v-if="readerDiff" class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <div class="p-3 bg-emerald-50 border border-emerald-200 rounded-lg max-h-48 overflow-auto">
+                  <div class="font-bold text-emerald-700 mb-1">新增 ({{ readerDiff.added.length }})</div>
+                  <div v-for="e in readerDiff.added" :key="e.path" class="truncate">{{ e.path }}</div>
+                </div>
+                <div class="p-3 bg-rose-50 border border-rose-200 rounded-lg max-h-48 overflow-auto">
+                  <div class="font-bold text-rose-700 mb-1">删除 ({{ readerDiff.removed.length }})</div>
+                  <div v-for="e in readerDiff.removed" :key="e.path" class="truncate">{{ e.path }}</div>
+                </div>
+                <div class="p-3 bg-amber-50 border border-amber-200 rounded-lg max-h-48 overflow-auto">
+                  <div class="font-bold text-amber-700 mb-1">链接变更 ({{ readerDiff.modified.length }})</div>
+                  <div v-for="e in readerDiff.modified" :key="e.path" class="truncate">{{ e.path }}</div>
+                </div>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-12 gap-4 min-h-[480px]">
+                <div class="md:col-span-4 border border-slate-200 rounded-lg p-3 overflow-auto max-h-[560px] text-xs space-y-1">
+                  <div v-if="readerTOCFlat.length === 0" class="text-slate-400 text-center py-8">选择文档库后在此展示目录树</div>
+                  <button
+                    v-for="item in readerTOCFlat"
+                    :key="item.key"
+                    @click="openReaderAsset(item.url)"
+                    :style="{ paddingLeft: (item.depth * 14 + 6) + 'px' }"
+                    class="w-full text-left py-1 pr-2 rounded hover:bg-slate-100 truncate cursor-pointer"
+                    :class="readerAssetURL.endsWith(item.url) && item.url ? 'bg-red-50 text-red-700 font-semibold' : 'text-slate-700'"
+                  >
+                    {{ item.title }}
+                  </button>
+                </div>
+                <div class="md:col-span-8 border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
+                  <iframe v-if="readerAssetURL" :src="readerAssetURL" sandbox="allow-same-origin" class="w-full h-[560px] bg-white"></iframe>
+                  <div v-else class="flex items-center justify-center h-[560px] text-xs text-slate-400">点击左侧目录条目即可免解压安全预览</div>
+                </div>
               </div>
             </div>
           </div>
@@ -1965,6 +2075,47 @@
               </div>
             </div>
 
+            <!-- Phase 3: 代理与后台定时巡检 -->
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 space-y-4">
+              <h3 class="text-base font-bold text-slate-800 flex items-center">
+                <i class="fa-solid fa-network-wired text-teal-600 mr-2"></i>
+                网络代理（支持 Windows WinHTTP 系统代理）
+              </h3>
+              <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                <select v-model="proxyForm.mode" class="px-3 py-1.5 border border-slate-300 rounded-lg">
+                  <option value="system">跟随系统代理</option>
+                  <option value="manual">手动代理</option>
+                  <option value="none">直连（禁用代理）</option>
+                </select>
+                <input v-model="proxyForm.url" placeholder="http://127.0.0.1:7890" class="px-3 py-1.5 border border-slate-300 rounded-lg" />
+                <input v-model="proxyForm.user" placeholder="用户名（可选）" class="px-3 py-1.5 border border-slate-300 rounded-lg" />
+                <input v-model="proxyForm.password" type="password" placeholder="密码（DPAPI 加密保存）" class="px-3 py-1.5 border border-slate-300 rounded-lg" />
+              </div>
+              <div class="flex items-center gap-2 text-xs">
+                <button @click="saveProxyConfig" class="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg cursor-pointer">保存代理配置</button>
+                <button @click="testProxyConfig" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg cursor-pointer">测试连通性</button>
+              </div>
+            </div>
+
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="text-base font-bold text-slate-800 flex items-center">
+                  <i class="fa-solid fa-clock-rotate-left text-amber-600 mr-2"></i>
+                  后台定时巡检与热备份
+                </h3>
+                <button @click="updateCRLNow" class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-xs cursor-pointer">立即刷新 CRL</button>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                <div v-for="job in scheduleJobs" :key="job.name" class="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-semibold text-slate-700">{{ job.name }} <span class="text-slate-400 font-normal">({{ job.interval }})</span></div>
+                    <div class="text-slate-500 truncate">{{ job.lastMsg || job.lastError || '尚未执行' }}</div>
+                  </div>
+                  <button @click="runScheduleJob(job.name)" class="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded shrink-0 cursor-pointer">立即执行</button>
+                </div>
+              </div>
+            </div>
+
             <!-- 保存按钮固定栏 -->
             <div class="flex items-center justify-between pt-2">
               <button
@@ -2606,6 +2757,8 @@
             const map = {
               docs: "文档下载中心",
               icslite: "ICSLite 官方直查",
+              houp: "找软件 (HOUP)",
+              reader: "离线阅读 & 目录对比",
               downloads: "下载任务管理",
               scanner: "本地文档库与扫描",
               crawler: "爬虫中心",
@@ -2613,6 +2766,133 @@
             };
             return map[activeTab.value] || "文档中心";
           });
+
+          // ---------------- Phase 3: 代理、HOUP、收藏、定时任务、离线阅读 ----------------
+          const proxyForm = ref({ mode: "system", url: "", user: "", password: "", hasPassword: false });
+          const houpCertStatus = ref({ hasCert: false, needsRenew: false });
+          const houpKeyword = ref("");
+          const houpResult = ref("");
+          const favorites = ref([]);
+          const scheduleJobs = ref([]);
+          const readerLibA = ref("");
+          const readerLibB = ref("");
+          const readerTOCFlat = ref([]);
+          const readerAssetURL = ref("");
+          const readerDiff = ref(null);
+
+          const loadProxyConfig = async () => {
+            try {
+              const res = await fetch("/api/system/proxy").then((r) => r.json());
+              if (res.code === 0 && res.data) proxyForm.value = { ...res.data, password: "" };
+            } catch (e) {}
+          };
+          const saveProxyConfig = async () => {
+            const res = await fetch("/api/system/proxy", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ ...proxyForm.value, keepExistingPass: !proxyForm.value.password }),
+            }).then((r) => r.json());
+            if (res.code === 0) { proxyForm.value = { ...res.data, password: "" }; showToast("代理配置已保存"); }
+            else showToast(res.message || "保存代理失败", "error");
+          };
+          const testProxyConfig = async () => {
+            const res = await fetch("/api/system/proxy/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }).then((r) => r.json());
+            if (res.code === 0) showToast(`代理连通成功: HTTP ${res.data.statusCode} (${res.data.latencyMs}ms)`);
+            else showToast("代理测试失败: " + (res.message || ""), "error");
+          };
+          const loadHOUPCertStatus = async () => {
+            try {
+              const res = await fetch("/api/houp/cert/status").then((r) => r.json());
+              if (res.code === 0 && res.data) houpCertStatus.value = res.data;
+            } catch (e) {}
+          };
+          const issueHOUPCert = async () => {
+            const res = await fetch("/api/houp/cert/issue", { method: "POST" }).then((r) => r.json());
+            if (res.code === 0) { houpCertStatus.value = res.data; showToast("HOUP 证书签发成功"); }
+            else showToast(res.message || "签发失败", "error");
+          };
+          const renewHOUPCert = async () => {
+            const res = await fetch("/api/houp/cert/renew", { method: "POST" }).then((r) => r.json());
+            if (res.code === 0) { houpCertStatus.value = res.data; showToast("HOUP 证书续期成功"); }
+            else showToast(res.message || "续期失败", "error");
+          };
+          const searchHOUPSuggest = async () => {
+            const res = await fetch(`/api/houp/suggest?keyword=${encodeURIComponent(houpKeyword.value)}`).then((r) => r.json());
+            if (res.code === 0) houpResult.value = JSON.stringify(res.data, null, 2);
+            else showToast(res.message || "HOUP 查询失败", "error");
+          };
+          const loadFavorites = async () => {
+            try {
+              const res = await fetch("/api/favorites").then((r) => r.json());
+              if (res.code === 0 && Array.isArray(res.data)) favorites.value = res.data;
+            } catch (e) {}
+          };
+          const isFavorite = (nid) => favorites.value.some((f) => f.nid === nid);
+          const toggleFavorite = async (doc) => {
+            if (isFavorite(doc.nid)) {
+              await fetch(`/api/favorites/${encodeURIComponent(doc.nid)}`, { method: "DELETE" });
+              showToast("已取消收藏");
+            } else {
+              await fetch("/api/favorites", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  nid: doc.nid,
+                  docName: doc.name,
+                  productName: doc.productName,
+                  productVersion: doc.versionName,
+                  libId: doc.libId || "",
+                  libVersion: doc.libVersion || "",
+                  lang: doc.lang || "zh",
+                  downloadUrl: doc.downloadUrl || "",
+                  autoUpdate: true,
+                }),
+              });
+              showToast("已收藏并开启自动更新巡检");
+            }
+            loadFavorites();
+          };
+          const loadScheduleJobs = async () => {
+            try {
+              const res = await fetch("/api/schedule/status").then((r) => r.json());
+              if (res.code === 0 && Array.isArray(res.data)) scheduleJobs.value = res.data;
+            } catch (e) {}
+          };
+          const runScheduleJob = async (name) => {
+            const res = await fetch(`/api/schedule/run/${name}`, { method: "POST" }).then((r) => r.json());
+            if (res.code === 0 && res.data) { scheduleJobs.value = res.data.jobs || []; showToast(res.data.message || "执行完成"); }
+            else showToast(res.message || "执行失败", "error");
+          };
+          const updateCRLNow = async () => {
+            const res = await fetch("/api/verify/crl/update", { method: "POST" }).then((r) => r.json());
+            if (res.code === 0) showToast(`CRL 已刷新，吊销记录数: ${res.data.revokedCount}`);
+            else showToast(res.message || "CRL 刷新失败", "error");
+          };
+          const flattenTOCNodes = (nodes, depth = 0, out = []) => {
+            (nodes || []).forEach((n, idx) => {
+              out.push({ key: `${depth}-${idx}-${n.title}`, title: n.title, url: n.url, depth });
+              if (n.children && n.children.length) flattenTOCNodes(n.children, depth + 1, out);
+            });
+            return out;
+          };
+          const loadReaderTOC = async () => {
+            readerTOCFlat.value = [];
+            readerAssetURL.value = "";
+            if (!readerLibA.value) return;
+            const res = await fetch(`/api/reader/toc/${encodeURIComponent(readerLibA.value)}`).then((r) => r.json());
+            if (res.code === 0 && Array.isArray(res.data)) readerTOCFlat.value = flattenTOCNodes(res.data);
+            else showToast(res.message || "读取目录失败", "error");
+          };
+          const openReaderAsset = (u) => {
+            if (!readerLibA.value || !u) return;
+            readerAssetURL.value = `/api/reader/asset/${encodeURIComponent(readerLibA.value)}/${u.replace(/^\/+/, "")}`;
+          };
+          const runTOCDiff = async () => {
+            if (!readerLibA.value || !readerLibB.value) { showToast("请选择两个文档库进行对比", "error"); return; }
+            const res = await fetch(`/api/reader/diff?libA=${encodeURIComponent(readerLibA.value)}&libB=${encodeURIComponent(readerLibB.value)}`).then((r) => r.json());
+            if (res.code === 0) readerDiff.value = res.data;
+            else showToast(res.message || "对比失败", "error");
+          };
 
           // ---------------- Phase 1: ICSLite 直查与本地文档库 ----------------
           const localLibraries = ref([]);
@@ -3664,6 +3944,10 @@
             await loadSettings();
             await loadAuthStatus();
             await loadBrowserDLStatus();
+            await loadProxyConfig();
+            await loadHOUPCertStatus();
+            await loadFavorites();
+            await loadScheduleJobs();
             await fetchStats();
             await fetchCategories();
             await checkCategorySyncStatus();
@@ -3803,6 +4087,29 @@
             loadTrashedTasks,
             restoreTask,
             permanentDeleteTask,
+            proxyForm,
+            saveProxyConfig,
+            testProxyConfig,
+            houpCertStatus,
+            houpKeyword,
+            houpResult,
+            issueHOUPCert,
+            renewHOUPCert,
+            searchHOUPSuggest,
+            favorites,
+            isFavorite,
+            toggleFavorite,
+            scheduleJobs,
+            runScheduleJob,
+            updateCRLNow,
+            readerLibA,
+            readerLibB,
+            readerTOCFlat,
+            readerAssetURL,
+            readerDiff,
+            loadReaderTOC,
+            openReaderAsset,
+            runTOCDiff,
           };
         },
       }).mount("#app");

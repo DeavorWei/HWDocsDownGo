@@ -773,6 +773,57 @@ func (r *Repository) UpdateDownloadTaskUnzipPath(id, unzipPath string) error {
 	}).Error
 }
 
+// GetCertificate 获取 HOUP mTLS 客户端证书
+func (r *Repository) GetCertificate(id string) (*Certificate, error) {
+	var cert Certificate
+	if err := r.db.Where("id = ?", id).First(&cert).Error; err != nil {
+		return nil, err
+	}
+	return &cert, nil
+}
+
+// SaveCertificate 保存或更新 HOUP mTLS 客户端证书
+func (r *Repository) SaveCertificate(cert *Certificate) error {
+	return r.db.Clauses(clause.OnConflict{
+		UpdateAll: true,
+	}).Create(cert).Error
+}
+
+// AddFavorite 添加或更新收藏文档
+func (r *Repository) AddFavorite(fav *FavoriteDoc) error {
+	return r.db.Clauses(clause.OnConflict{
+		UpdateAll: true,
+	}).Create(fav).Error
+}
+
+// RemoveFavorite 取消收藏文档
+func (r *Repository) RemoveFavorite(nid string) error {
+	return r.db.Where("nid = ?", nid).Delete(&FavoriteDoc{}).Error
+}
+
+// GetAllFavorites 获取全部收藏文档
+func (r *Repository) GetAllFavorites() ([]FavoriteDoc, error) {
+	var list []FavoriteDoc
+	err := r.db.Order("updated_at DESC").Find(&list).Error
+	return list, err
+}
+
+// UpdateLocalLibraryUpgradeStatus 更新本地文档库升级检测状态
+func (r *Repository) UpdateLocalLibraryUpgradeStatus(id string, hasUpgrade bool, latestVer, latestURL string, isOffline bool) error {
+	return r.db.Model(&LocalLibrary{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"has_upgrade":           hasUpgrade,
+		"latest_online_version": latestVer,
+		"latest_download_url":   latestURL,
+		"is_offline":            isOffline,
+		"updated_at":            time.Now(),
+	}).Error
+}
+
+// BackupSQLite 使用 SQLite VACUUM INTO 执行无锁热备份
+func (r *Repository) BackupSQLite(destPath string) error {
+	return r.db.Exec("VACUUM INTO ?", destPath).Error
+}
+
 // GetSetting 获取配置
 func (r *Repository) GetSetting(key, defaultVal string) string {
 	var s Setting

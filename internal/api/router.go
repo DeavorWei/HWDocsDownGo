@@ -99,6 +99,44 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 		apiGroup.POST("/settings", h.UpdateSettings)
 		apiGroup.POST("/system/open-folder", h.OpenFolder)
 		apiGroup.POST("/system/shutdown", h.Shutdown)
+
+		// 代理管理
+		apiGroup.GET("/system/proxy", h.GetProxyConfig)
+		apiGroup.POST("/system/proxy", h.UpdateProxyConfig)
+		apiGroup.POST("/system/proxy/test", h.TestProxyConfig)
+
+		// HOUP mTLS 与找软件
+		apiGroup.GET("/houp/cert/status", h.GetHOUPCertStatus)
+		apiGroup.POST("/houp/cert/issue", h.IssueHOUPCert)
+		apiGroup.POST("/houp/cert/renew", h.RenewHOUPCert)
+		apiGroup.GET("/houp/productlines", h.GetHOUPProductLines)
+		apiGroup.GET("/houp/products", h.GetHOUPProducts)
+		apiGroup.GET("/houp/versions", h.GetHOUPVersions)
+		apiGroup.GET("/houp/files", h.GetHOUPFiles)
+		apiGroup.GET("/houp/suggest", h.GetHOUPSuggest)
+		apiGroup.POST("/houp/doc-details", h.GetHOUPDocDetails)
+		apiGroup.GET("/houp/version-properties", h.GetHOUPVersionProperties)
+		apiGroup.POST("/houp/soft-versions", h.GetHOUPSoftVersions)
+		apiGroup.POST("/houp/download", h.DownloadHOUPSoftware)
+
+		// CMS / OpenPGP 签名校验与 CRL
+		apiGroup.POST("/verify/file", h.VerifyLocalFile)
+		apiGroup.POST("/verify/crl/update", h.UpdateCRL)
+
+		// 收藏夹
+		apiGroup.GET("/favorites", h.GetFavorites)
+		apiGroup.POST("/favorites", h.AddFavorite)
+		apiGroup.DELETE("/favorites/:nid", h.RemoveFavorite)
+
+		// 后台定时巡检
+		apiGroup.GET("/schedule/status", h.GetScheduleStatus)
+		apiGroup.POST("/schedule/run/:job", h.RunScheduleJob)
+
+		// HDX / HWICS 离线阅读与 TOC 对比
+		apiGroup.GET("/reader/libraries", h.GetReaderLibraries)
+		apiGroup.GET("/reader/toc/:libId", h.GetReaderTOC)
+		apiGroup.GET("/reader/asset/:libId/*filepath", h.GetReaderAsset)
+		apiGroup.GET("/reader/diff", h.DiffReaderTOC)
 	}
 
 	// WebSocket 端点

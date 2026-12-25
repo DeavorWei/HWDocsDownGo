@@ -19,9 +19,14 @@ import (
 	"hwdocsdown/internal/config"
 	"hwdocsdown/internal/crawler"
 	"hwdocsdown/internal/downloader"
+	"hwdocsdown/internal/houp"
 	"hwdocsdown/internal/logger"
+	"hwdocsdown/internal/proxy"
+	"hwdocsdown/internal/reader"
 	"hwdocsdown/internal/scanner"
+	"hwdocsdown/internal/schedule"
 	"hwdocsdown/internal/store"
+	"hwdocsdown/internal/verify"
 )
 
 type ServerHandler struct {
@@ -33,6 +38,12 @@ type ServerHandler struct {
 	browserHandler *browserdl.Handler
 	compatServer   *browserdl.CompatServer
 	offlineQueue   *browserdl.OfflineQueueClient
+	proxyMgr       *proxy.Manager
+	houpCertMgr    *houp.CertManager
+	houpClient     *houp.Client
+	verifier       *verify.Verifier
+	scheduler      *schedule.Scheduler
+	readerMgr      *reader.ReaderManager
 	crawlerEngine  *crawler.CrawlerEngine
 	downManager    *downloader.DownloadManager
 	localScanner   *scanner.LocalScanner

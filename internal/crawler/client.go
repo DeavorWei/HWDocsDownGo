@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +62,16 @@ func NewHttpClient() *HttpClient {
 		},
 		isFirstReq: true,
 		limiter:    NewAdaptiveRateLimiter(initialThreads),
+	}
+}
+
+// SetProxyFunc 注入动态代理函数（热更新即时生效）
+func (c *HttpClient) SetProxyFunc(fn func(*http.Request) (*url.URL, error)) {
+	if c.client == nil {
+		return
+	}
+	if tr, ok := c.client.Transport.(*http.Transport); ok && tr != nil {
+		tr.Proxy = fn
 	}
 }
 

@@ -163,6 +163,36 @@ type LocalLibrary struct {
 	UpdatedAt           time.Time `json:"updatedAt"`
 }
 
+// Certificate HOUP 客户端 mTLS 证书档案（私钥 PEM 经 DPAPI/AES 加密落盘）
+type Certificate struct {
+	ID            string    `gorm:"primaryKey;column:id" json:"id"`
+	DeviceID      string    `gorm:"column:device_id;index" json:"deviceId"`
+	CertPEM       string    `gorm:"column:cert_pem" json:"-"`
+	KeyPEMEnc     string    `gorm:"column:key_pem_enc" json:"-"`
+	Subject       string    `gorm:"column:subject" json:"subject"`
+	NotBefore     time.Time `gorm:"column:not_before" json:"notBefore"`
+	NotAfter      time.Time `gorm:"column:not_after" json:"notAfter"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// FavoriteDoc 收藏文档与自动更新订阅
+type FavoriteDoc struct {
+	NID            string    `gorm:"primaryKey;column:nid" json:"nid"`
+	DocName        string    `gorm:"column:doc_name" json:"docName"`
+	ProductName    string    `gorm:"column:product_name;index" json:"productName"`
+	ProductVersion string    `gorm:"column:product_version" json:"productVersion"`
+	LibID          string    `gorm:"column:lib_id;index" json:"libId"`
+	LibVersion     string    `gorm:"column:lib_version" json:"libVersion"`
+	Lang           string    `gorm:"column:lang" json:"lang"`
+	DownloadURL    string    `gorm:"column:download_url" json:"downloadUrl"`
+	AutoUpdate     bool      `gorm:"column:auto_update;default:true" json:"autoUpdate"`
+	HasNewVersion  bool      `gorm:"column:has_new_version;default:false" json:"hasNewVersion"`
+	LatestVersion  string    `gorm:"column:latest_version" json:"latestVersion"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
 // Setting 系统配置表
 type Setting struct {
 	Key       string    `gorm:"primaryKey;column:key" json:"key"`

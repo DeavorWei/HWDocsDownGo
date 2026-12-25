@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,6 +23,7 @@ import (
 	"hwdocsdown/internal/config"
 	"hwdocsdown/internal/crawler"
 	"hwdocsdown/internal/logger"
+	"hwdocsdown/internal/proxy"
 	"hwdocsdown/internal/store"
 )
 
@@ -30,6 +32,7 @@ type DownloadTaskRunner struct {
 	repo              *store.Repository
 	docCrawler        *crawler.DocCrawler
 	authProvider      crawler.AuthProvider
+	tlsConfigProvider func(host string) *tls.Config
 	rateLimiter       *RateLimiter
 	cpuMonitor        *CPUMonitor
 	onExtractComplete func(dir string)
@@ -77,9 +80,26 @@ func (r *DownloadTaskRunner) Cancel() {
 	r.cancel()
 }
 
+// SetTLSConfigProvider 设置按域名动态获取 TLS 配置（用于 HOUP mTLS 下载）
+func (r *DownloadTaskRunner) SetTLSConfigProvider(fn func(host string) *tls.Config) {
+	r.tlsConfigProvider = fn
+}
+
+func (r *DownloadTaskRunner) tlsConfigForURL(rawURL string) *tls.Config {
+	if r.tlsConfigProvider != nil {
+		if u, err := url.Parse(rawURL); err == nil {
+			if cfg := r.tlsConfigProvider(strings.ToLower(u.Hostname())); cfg != nil {
+				return cfg
+			}
+		}
+	}
+	return &tls.Config{InsecureSkipVerify: true}
+}
+
 var probeClient = &http.Client{
 	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
+		Proxy:               proxy.GlobalProxyFunc,
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		MaxIdleConns:        50,
 		MaxIdleConnsPerHost: 10,
@@ -212,6 +232,13 @@ func newDownloadHttpClient(timeout time.Duration, maxIdleConns int) *http.Client
 }
 
 func newDownloadHttpClientWithTrace(timeout time.Duration, maxIdleConns int) (*http.Client, *[]http.Header) {
+	return newDownloadHttpClientWithTraceTLS(timeout, maxIdleConns, nil)
+}
+
+func newDownloadHttpClientWithTraceTLS(timeout time.Duration, maxIdleConns int, tlsCfg *tls.Config) (*http.Client, *[]http.Header) {
+	if tlsCfg == nil {
+		tlsCfg = &tls.Config{InsecureSkipVerify: true}
+	}
 	var redirectHeaders []http.Header
 	var mu sync.Mutex
 	client := &http.Client{
@@ -239,7 +266,8 @@ func newDownloadHttpClientWithTrace(timeout time.Duration, maxIdleConns int) (*h
 			return nil
 		},
 		Transport: &http.Transport{
-			TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+			Proxy:                 proxy.GlobalProxyFunc,
+			TLSClientConfig:       tlsCfg,
 			ResponseHeaderTimeout: 30 * time.Second,
 			IdleConnTimeout:       60 * time.Second,
 			MaxIdleConns:          maxIdleConns,
@@ -395,7 +423,8 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	}()
 
 	sharedTransport := &http.Transport{
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+		Proxy:                 proxy.GlobalProxyFunc,
+		TLSClientConfig:       r.tlsConfigForURL(downloadURL),
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
 		MaxIdleConns:          numThreads,
@@ -715,7 +744,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingBytes))
 	}
 
-	client, redirectHeaders := newDownloadHttpClientWithTrace(0, 10)
+	client, redirectHeaders := newDownloadHttpClientWithTraceTLS(0, 10, r.tlsConfigForURL(downloadURL))
 	resp, err := client.Do(req)
 	if err != nil {
 		if r.ctx.Err() != nil {

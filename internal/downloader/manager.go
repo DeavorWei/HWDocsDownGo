@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -22,6 +23,7 @@ type DownloadManager struct {
 	repo              *store.Repository
 	docCrawler        *crawler.DocCrawler
 	authProvider      crawler.AuthProvider
+	tlsConfigProvider func(host string) *tls.Config
 	rateLimiter       *RateLimiter
 	cpuMonitor        *CPUMonitor
 	onExtractComplete func(dir string)
@@ -57,6 +59,13 @@ func NewDownloadManager(repo *store.Repository, docCrawler *crawler.DocCrawler) 
 func (dm *DownloadManager) SetAuthProvider(p crawler.AuthProvider) {
 	dm.mu.Lock()
 	dm.authProvider = p
+	dm.mu.Unlock()
+}
+
+// SetTLSConfigProvider 注入按域名动态获取 TLS 配置的回调（如 HOUP mTLS 客户端证书）
+func (dm *DownloadManager) SetTLSConfigProvider(fn func(host string) *tls.Config) {
+	dm.mu.Lock()
+	dm.tlsConfigProvider = fn
 	dm.mu.Unlock()
 }
 
@@ -357,6 +366,7 @@ func (dm *DownloadManager) executeTask(taskID string) {
 	})
 	dm.mu.Lock()
 	runner.SetRuntimeExtras(dm.authProvider, dm.rateLimiter, dm.cpuMonitor, dm.onExtractComplete)
+	runner.SetTLSConfigProvider(dm.tlsConfigProvider)
 	delete(dm.queuedSet, taskID)
 	dm.runners[taskID] = runner
 	dm.mu.Unlock()
