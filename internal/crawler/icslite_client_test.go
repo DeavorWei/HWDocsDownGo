@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"hwdocsdown/internal/store"
@@ -32,7 +33,7 @@ func (s stubAuthProvider) GetSSOUUID() string   { return s.uuid }
 func (s stubAuthProvider) GetSSOCookie() string { return s.cookie }
 
 func TestICSLiteClientEndpoints(t *testing.T) {
-	var gotUA, gotSSOUUID, gotCookie string
+	var gotUA, gotSSOUUID, gotCookie, gotProdVer string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUA = r.Header.Get("User-Agent")
 		gotSSOUUID = r.Header.Get("ssouuid")
@@ -45,6 +46,14 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 				"data": []string{"CloudEngine 6800", "NetEngine 8000"},
 			})
 		case "/icsliteweb/api/clientdocinfo/getprodvers":
+			pn := strings.TrimSpace(r.URL.Query().Get("prodname"))
+			pv := strings.TrimSpace(r.URL.Query().Get("prodver"))
+			if pn == "" || pv == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":10001,"msg":"BINDING_ERROR"}`))
+				return
+			}
+			gotProdVer = pv
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0,
 				"data": []string{"V300R024C00", "V300R025C00"},
@@ -108,6 +117,16 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 	vers, err := client.FetchProdVersions(ctx, "CloudEngine 6800", "")
 	if err != nil || len(vers) != 2 {
 		t.Fatalf("FetchProdVersions failed: %v %v", vers, err)
+	}
+	if gotProdVer != "all" {
+		t.Fatalf("expected empty prodVer to default to \"all\", got %q", gotProdVer)
+	}
+	vers2, err := client.FetchProdVersions(ctx, "CloudEngine 6800", "V300")
+	if err != nil || len(vers2) != 2 || gotProdVer != "V300" {
+		t.Fatalf("FetchProdVersions with prefix failed: vers=%v gotProdVer=%q err=%v", vers2, gotProdVer, err)
+	}
+	if _, err := client.FetchProdVersions(ctx, "   ", ""); err == nil {
+		t.Fatalf("expected error for blank prodName")
 	}
 	docs, err := client.FetchDocInfos(ctx, "CloudEngine 6800", "V300R025C00", "zh", "supporte")
 	if err != nil || len(docs) != 1 || docs[0].Place != "/docs/ce6800.hdx" {

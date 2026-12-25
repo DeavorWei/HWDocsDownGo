@@ -3,6 +3,7 @@ package crawler
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,5 +99,29 @@ func TestAdaptiveRateLimiter_ReportSuccessRecovery(t *testing.T) {
 	}
 	if limiter.GetLimit() != 2 {
 		t.Fatalf("expected limit recovered to 2 after 20 successes, got %d", limiter.GetLimit())
+	}
+}
+
+func TestAdaptiveRateLimiter_SingleThreadReasonWording(t *testing.T) {
+	limiter := NewAdaptiveRateLimiter(1)
+	reasonCh := make(chan string, 2)
+	limiter.SetOnLimitChange(func(oldLimit, newLimit int, reason string, backoff time.Duration) {
+		reasonCh <- reason
+	})
+
+	_, limit, changed := limiter.ReportError(500, "internal error", nil)
+	if limit != 1 || changed {
+		t.Fatalf("expected limit=1 changed=false, got limit=%d changed=%v", limit, changed)
+	}
+	select {
+	case reason := <-reasonCh:
+		if strings.Contains(reason, "1 -> 1") {
+			t.Fatalf("unexpected halving wording for single thread: %q", reason)
+		}
+		if !strings.Contains(reason, "单线程") {
+			t.Fatalf("expected single-thread wording, got %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for onLimitChange callback")
 	}
 }

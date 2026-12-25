@@ -141,8 +141,10 @@ func (l *AdaptiveRateLimiter) ReportError(statusCode int, respBodyStr string, er
 			if newLimit != oldLimit {
 				l.currentLimit = newLimit
 				changed = true
+				reason = fmt.Sprintf("初次触发限流 (HTTP %d)，执行随机退避并调减并发线程数 (%d -> %d)", statusCode, oldLimit, l.currentLimit)
+			} else {
+				reason = fmt.Sprintf("单线程模式下初次触发限流 (HTTP %d)，执行随机退避以恢复频控桶", statusCode)
 			}
-			reason = fmt.Sprintf("初次触发限流 (HTTP %d)，执行随机退避并调减并发线程数 (%d -> %d)", statusCode, oldLimit, l.currentLimit)
 
 		case l.errorStreak >= 2:
 			// 规则 2：还报错，则线程降低为 1
@@ -169,8 +171,10 @@ func (l *AdaptiveRateLimiter) ReportError(statusCode int, respBodyStr string, er
 			if newLimit != oldLimit {
 				l.currentLimit = newLimit
 				changed = true
+				reason = fmt.Sprintf("遇到请求异常，执行随机退避并减半并发线程数 (%d -> %d)", oldLimit, l.currentLimit)
+			} else {
+				reason = "单线程模式下遭遇请求异常，执行随机退避"
 			}
-			reason = fmt.Sprintf("遇到请求异常，执行随机退避并减半并发线程数 (%d -> %d)", oldLimit, l.currentLimit)
 		} else {
 			jitter := time.Duration(rand.IntN(1500)+1000) * time.Millisecond
 			backoff = 2000*time.Millisecond + jitter

@@ -94,6 +94,17 @@ func IsWsfCheckError(err error) bool {
 	return strings.Contains(errMsg, "wsf check error") || strings.Contains(errMsg, "support-productservice-010001")
 }
 
+// isRetryableHTTPStatus 判断非 2xx HTTP 状态码是否属于可重试的临时/频控异常
+func isRetryableHTTPStatus(statusCode int, respBodyStr string) bool {
+	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusRequestTimeout {
+		return true
+	}
+	if statusCode >= 500 {
+		return true
+	}
+	return IsRateLimitError(statusCode, respBodyStr, nil)
+}
+
 // DoRequest 发起带有完整现代 Chrome 浏览器特性的 HTTP 请求 (支持 Context 取消、自适应降级与随机退避自愈)
 func (c *HttpClient) DoRequest(ctx context.Context, method, urlStr string, body []byte, referer string) ([]byte, error) {
 	return c.DoRequestWithHeaders(ctx, method, urlStr, body, referer, nil)
@@ -222,6 +233,9 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 		latency := time.Since(startTime)
 
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = err
 			var backoff time.Duration = time.Duration(attempt*800) * time.Millisecond
 			if c.limiter != nil {
@@ -229,6 +243,16 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 				if b > 0 {
 					backoff = b
 				}
+			}
+			if attempt >= maxAttempts {
+				logger.Warn("HTTP 请求连接失败，已达最大重试次数",
+					zap.String("url", urlStr),
+					zap.Int("attempt", attempt),
+					zap.Int("maxAttempts", maxAttempts),
+					zap.Duration("latency", latency),
+					zap.Error(err),
+				)
+				break
 			}
 			logger.Warn("HTTP 请求连接失败，执行随机退避重试...",
 				zap.String("url", urlStr),
@@ -298,11 +322,36 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 			return nil, fmt.Errorf("华为安全网关拦截 (WSF check error): %s", respBodyStr)
 		}
 
-		// 遇到 429 限流或异常状态码：触发随机退避并调减并发线程数
+		// 确定性客户端错误（如 400 参数校验失败、401/403/404 等非频控 4xx）：直接返回，不重试且不污染全局限流器
+		if !isRetryableHTTPStatus(resp.StatusCode, respBodyStr) {
+			logger.Warn("HTTP 响应返回不可重试状态码，直接终止请求",
+				zap.String("url", urlStr),
+				zap.Int("status", resp.StatusCode),
+				zap.Duration("latency", latency),
+				zap.String("response", truncate(respBodyStr, 150)),
+			)
+			return nil, fmt.Errorf("HTTP 状态码错误: %d, 返回内容: %s", resp.StatusCode, truncate(respBodyStr, 100))
+		}
+
+		// 遇到 429 限流或 5xx 等可重试异常：触发随机退避并调减并发线程数
 		var backoff time.Duration = time.Duration(attempt*1000) * time.Millisecond
 		var currentLimit int
 		if c.limiter != nil {
 			backoff, currentLimit, _ = c.limiter.ReportError(resp.StatusCode, respBodyStr, nil)
+		}
+
+		lastErr = fmt.Errorf("HTTP 状态码错误: %d, 返回内容: %s", resp.StatusCode, truncate(respBodyStr, 100))
+		if attempt >= maxAttempts {
+			logger.Warn("HTTP 响应状态码异常，已达最大重试次数",
+				zap.String("url", urlStr),
+				zap.Int("status", resp.StatusCode),
+				zap.Int("attempt", attempt),
+				zap.Int("maxAttempts", maxAttempts),
+				zap.Duration("latency", latency),
+				zap.Int("currentConcurrencyLimit", currentLimit),
+				zap.String("response", truncate(respBodyStr, 150)),
+			)
+			break
 		}
 
 		logger.Warn("HTTP 响应状态码异常，执行随机退避重试",
@@ -316,7 +365,6 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 			zap.String("response", truncate(respBodyStr, 150)),
 		)
 
-		lastErr = fmt.Errorf("HTTP 状态码错误: %d, 返回内容: %s", resp.StatusCode, truncate(respBodyStr, 100))
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

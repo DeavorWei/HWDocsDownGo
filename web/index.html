@@ -2981,14 +2981,19 @@
           const selectICSLiteProduct = async (name) => {
             icsQuery.value.productName = name;
             icsQuery.value.productVer = "";
+            icsVersions.value = [];
             icsSuggests.value = [];
             try {
               const res = await fetch(`/api/icslite/prodvers?productName=${encodeURIComponent(name)}`).then((r) => r.json());
+              if (icsQuery.value.productName !== name) return;
               if (res.code === 0 && Array.isArray(res.data)) {
                 icsVersions.value = res.data;
+              } else if (res.message) {
+                showToast("获取产品版本列表失败: " + res.message, "error");
               }
             } catch (e) {
               console.error(e);
+              showToast("获取产品版本列表失败: " + e.message, "error");
             }
           };
 

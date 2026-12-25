@@ -333,9 +333,20 @@ func SuggestProdNames(query string, allNames []string, limit int) []string {
 
 // FetchProdVersions 获取指定产品全部版本清单
 func (c *ICSLiteClient) FetchProdVersions(ctx context.Context, prodName, prodVer string) ([]string, error) {
+	name := strings.TrimSpace(prodName)
+	if name == "" {
+		return nil, fmt.Errorf("获取产品版本列表失败: prodname 不能为空")
+	}
+	// 华为 getprodvers 接口对 prodver 有非空校验（传空串会返回 400 BINDING_ERROR），
+	// 未指定版本前缀时使用 "all"，服务端会回退返回该产品的全部版本列表。
+	ver := strings.TrimSpace(prodVer)
+	if ver == "" {
+		ver = "all"
+	}
+
 	q := url.Values{}
-	q.Set("prodname", strings.TrimSpace(prodName))
-	q.Set("prodver", strings.TrimSpace(prodVer))
+	q.Set("prodname", name)
+	q.Set("prodver", ver)
 	q.Set("lang", "all")
 	q.Set("domaintype", "all")
 
