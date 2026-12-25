@@ -8,25 +8,42 @@
 
 ## 🌟 核心功能与亮点
 
-- ⚡ **在线全自动深度爬虫**：
+- ⚡ **在线全自动深度爬虫 + ICSLite 官方直查**：
   - 支持 **大类 ➔ 产品线 ➔ 型号树 ➔ 细分版本 ➔ 产品文档** 的全链路自动化级联递归爬取；
-  - 深度解析 `second-item` 树状聚合数据，单产品线即可秒级收录上千篇文档。
+  - 集成 `/icsliteweb/*` 官方文档包直查接口（支持全量产品名 6h 缓存 + 最长公共子串模糊联想、版本清单、HDX/HWICS 文档包与网元包入库、Office 文档检索与批量下线检测）。
+- 🧩 **官方版本比较与升级引擎 (`internal/version`)**：
+  - 完整对齐 VRC（含 `&` 叠加态与 `C00` 补齐）、RCL（含客户定制码隔离）、DOT、LibVersion 与 `(GPI)` 隔离规则；
+  - 支持 `0/1/V/R/C/L/P/ALL` 级别跨度控制，精准驱动文档“最新版”打标与本地库升级巡检。
+- 🌐 **浏览器下载接管与云端离线队列 (`internal/browserdl`)**：
+  - 兼容华为官网 `127.0.0.1:51299` WebSocket 协议（10 类 RPC 消息、Origin 与华为下载域白名单、`offeringDir` 防穿越清洗）；
+  - 支持 Windows 一键注册/注销 `HWToolICSLite://` 自定义 URL Protocol 与 `--dl-start` 静默拉起模式；
+  - 支持一键拉取官网云端“离线下载队列”并入队。
+- 🔐 **Uniportal OAuth2 登录与 DPAPI 凭据加密 (`internal/auth`)**：
+  - 支持打开官方登录页 + `mtoken` 换取 25 分钟自动续期 SSO Token（`ssouuid` + SSO Cookie 自动注入爬虫与下载器）；
+  - Windows 使用 DPAPI（`crypt32.dll`），非 Windows 使用本机派生 AES-256-GCM 加密存储 Cookie、mtoken、代理密码与 mTLS 私钥。
 - 🛡️ **网关安全防护兼容与智能熔断**：
   - 针对华为官方网关安全防护（WSF Check），支持在 Web 界面一键配置浏览器 Cookie 凭据；
   - 具备 **自动拦截检测与智能熔断机制**，遇到拦截即刻暂停爬取并输出清晰的排查指引，避免无意义请求。
+- 🚀 **增强下载引擎与响应头诊断 (`internal/downloader`)**：
+  - 调用官方 `doc/file-info` 接口动态解析 CDN 高速直链，也支持直链任务（HOUP 节点 IO 异常自动回退 `download.huawei.com`）；
+  - 100MB 分片 `.info` 原子断点续传、全局令牌桶限速、20 点滑动窗口速率平滑、Windows CPU >70% 自动退避；
+  - 回溯最多 6 跳重定向头提取 `ErrCode / ErrDescZh / ErrRedirectUrl / SHA256`，落盘前流式校验 SHA-256；
+  - 4 倍磁盘空间预检 + 防 ZipSlip/ZipBomb 安全解压、下载回收站（软删除/恢复/彻底删除）与防公式注入 CSV 导出（UTF-8 BOM）。
+- 🧰 **HOUP mTLS 找软件、CMS/PGP 验签与系统代理 (`internal/houp`, `internal/verify`, `internal/proxy`)**：
+  - 自动探测 Windows WinHTTP 系统代理，也支持手动/直连切换与连通性测试；
+  - 支持签发/续期 HOUP RSA-4096 mTLS 客户端证书并检索软件产品线、版本与文件；
+  - 内置华为官方 `Integrity Root CA - G2` 与 RSA/ECC OpenPGP 公钥，支持 `.p7s`（含 CRL 吊销核验）与 `.asc` 分离签名校验。
+- 🔍 **本地文档库扫描、收藏订阅、定时巡检与离线阅读 (`internal/scanner`, `internal/schedule`, `internal/reader`)**：
+  - 免解压读取 `.hdx`/`.hwics` 内 `profile.xml`，自动建立本地文档库档案并精准匹配入库；
+  - 支持文档收藏与后台定时巡检（6h 升级检测、12h 下线巡检、6h 收藏更新、24h SQLite `VACUUM INTO` 热备份保留近 5 份与 CRL 刷新）；
+  - 内置有界 LRU 16 句柄离线阅读器（防路径穿越 + CSP 沙箱头）与双版本 TOC 目录 Diff 对比。
 - 📊 **Uber Zap 高性能日志架构**：
   - **彩色控制台输出**：终端日志清晰分级，关键指标与 HTTP 标头一目了然；
-  - **日志滚动归档**：自动持久化存储于 `HWDDGoData/logs/hwdocsdown.log`，支持按 20MB 大小自动轮转切分；
-  - **WebSocket 实时推流**：Web 页面控制台实时接收黑底绿字推流日志，提供极佳的可视化体验。
-- 🚀 **官方直链解析与多线程断点续传**：
-  - 调用官方 `doc/file-info` 接口动态解析 CDN 高速直链；
-  - 支持 HTTP Range 断点续传、并发控制、多任务队列、实时下载速率与百分比监控。
-- 🔍 **本地文档智能扫描与双向打标**：
-  - 自动递归扫描本地下载目录，基于文件名、NID、格式进行精确与模糊匹配；
-  - 自动在 Web 端高亮标注 **【已下载】** 绿色徽章，支持在页面上一键唤起系统资源管理器定位本地文件。
+  - **日志滚动归档**：自动持久化存储于 `HWDDGoData/logs/`，支持启动转储与滚动清理；
+  - **WebSocket 实时推流**：Web 页面控制台实时接收推流日志与任务进度。
 - 📦 **纯 Go 驱动，零外部依赖**：
   - 采用纯 Go 实现的 SQLite 驱动（`glebarez/sqlite`），无需安装 GCC，无 CGO 依赖；
-  - 前端基于 Vue 3 SPA + Tailwind CSS 构建，利用 Go `embed.FS` 打包为单个独立可执行文件，开箱即用。
+  - 支持 Windows / Linux 零 CGO 交叉编译，前端基于 Vue 3 + Tailwind CSS 通过 `embed.FS` 打包为单个可执行文件。
 
 ---
 
@@ -44,7 +61,7 @@ HWDocsDownGo/
 │   └── logs/                   # Zap 滚动日志归档目录
 │       └── hwdocsdown.log      # 系统运行日志
 ├── cmd/server/                 # 服务启动入口
-├── internal/                   # 核心业务模块 (api, config, crawler, downloader, logger, scanner, store)
+├── internal/                   # 核心业务模块 (api, auth, browserdl, config, crawler, downloader, houp, logger, proxy, reader, scanner, schedule, store, verify, version)
 ├── web/                        # 前端 SPA 页面与静态资源
 └── build.bat                   # Windows 一键编译批处理脚本
 ```
@@ -84,6 +101,7 @@ go run cmd/server/main.go
 | `--log` | `./HWDDGoData/logs` | 自定义日志保存目录 |
 | `--debug` | `false` | 是否开启详细 Debug 调试日志 |
 | `--no-browser` | `false` | 启动后不自动在默认浏览器中打开网页 |
+| `--dl-start` | `false` | 静默拉起模式（供浏览器 `HWToolICSLite://` 协议调用；若主端口已有实例则自动退出） |
 
 示例：
 ```powershell

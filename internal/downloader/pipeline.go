@@ -151,7 +151,19 @@ func ExtractZipSafe(zipPath, targetDir string) error {
 	return nil
 }
 
-// ExportTasksCSV 导出任务列表为带 UTF-8 BOM 的 CSV（兼容 Excel 直接打开）
+func sanitizeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	default:
+		return s
+	}
+}
+
+// ExportTasksCSV 导出任务列表为带 UTF-8 BOM 的 CSV（兼容 Excel 直接打开，防公式注入）
 func ExportTasksCSV(tasks []store.DownloadTask) ([]byte, error) {
 	var buf bytes.Buffer
 	// UTF-8 BOM
@@ -160,19 +172,19 @@ func ExportTasksCSV(tasks []store.DownloadTask) ([]byte, error) {
 	_ = w.Write([]string{"任务ID", "文档NID", "文档名称", "格式", "文件名", "状态", "进度(%)", "已下载字节", "总字节", "错误码", "校验状态", "SHA256", "保存路径", "更新时间"})
 	for _, t := range tasks {
 		_ = w.Write([]string{
-			t.ID,
-			t.DocNID,
-			t.DocName,
-			t.DocType,
-			t.FileName,
+			sanitizeCSVCell(t.ID),
+			sanitizeCSVCell(t.DocNID),
+			sanitizeCSVCell(t.DocName),
+			sanitizeCSVCell(t.DocType),
+			sanitizeCSVCell(t.FileName),
 			TaskStatus(t.Status).String(),
 			fmt.Sprintf("%.1f", t.Progress),
 			strconv.FormatInt(t.DownloadedBytes, 10),
 			strconv.FormatInt(t.TotalBytes, 10),
-			t.ErrorCode,
-			t.VerifyStatus,
-			t.SHA256,
-			t.SavePath,
+			sanitizeCSVCell(t.ErrorCode),
+			sanitizeCSVCell(t.VerifyStatus),
+			sanitizeCSVCell(t.SHA256),
+			sanitizeCSVCell(t.SavePath),
 			t.UpdatedAt.Format("2006-01-02 15:04:05"),
 		})
 	}

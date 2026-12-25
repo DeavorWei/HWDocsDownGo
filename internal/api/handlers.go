@@ -642,6 +642,25 @@ func (h *ServerHandler) OpenFolder(c *gin.Context) {
 	}
 	targetPath = filepath.Clean(targetPath)
 
+	// 安全收敛：仅允许打开下载目录或数据根目录内的路径
+	if cfg.DownloadDir != "" {
+		allowedBases := []string{filepath.Clean(cfg.DownloadDir)}
+		if cfg.DBPath != "" {
+			allowedBases = append(allowedBases, filepath.Clean(filepath.Dir(cfg.DBPath)))
+		}
+		allowed := false
+		for _, base := range allowedBases {
+			if rel, rErr := filepath.Rel(base, targetPath); rErr == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			fail(c, 403, "仅允许打开程序下载目录或数据目录内的路径")
+			return
+		}
+	}
+
 	// 检查路径是否存在
 	fi, err := os.Stat(targetPath)
 	if err != nil {
