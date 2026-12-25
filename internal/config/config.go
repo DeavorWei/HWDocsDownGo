@@ -29,6 +29,7 @@ type Config struct {
 	RemainOriginZip    bool   `json:"remainOriginZip"`   // 解压后保留原始压缩包
 	CompatICSLitePort  bool   `json:"compatIcsLitePort"` // 启用 127.0.0.1:51299 兼容监听
 	CustomWSOrigins    string `json:"customWsOrigins"`   // 自定义浏览器接管 Origin（逗号/分号分隔）
+	UseICSLiteEngine   bool   `json:"useIcsLiteEngine"`  // 爬虫中心优先使用 ICSLite 新引擎拉取文档包
 }
 
 var (
@@ -81,6 +82,7 @@ func InitConfig(repo *store.Repository) Config {
 		RemainOriginZip:    getBoolSetting(repo, "remain_origin_zip", true),
 		CompatICSLitePort:  getBoolSetting(repo, "compat_icslite_port", true),
 		CustomWSOrigins:    repo.GetSetting("custom_ws_origins", ""),
+		UseICSLiteEngine:   getBoolSetting(repo, "crawler_use_icslite_engine", true),
 	}
 
 	GlobalConfig = cfg
@@ -201,6 +203,19 @@ func UpdateExtendedSettings(repo *store.Repository, rateLimitKBps int, enableCPU
 
 	GlobalConfig.CustomWSOrigins = strings.TrimSpace(customWSOrigins)
 	repo.SetSetting("custom_ws_origins", GlobalConfig.CustomWSOrigins)
+}
+
+// SetUseICSLiteEngine 切换并持久化爬虫中心“优先使用 ICSLite 新引擎”开关
+func SetUseICSLiteEngine(repo *store.Repository, enabled bool) {
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	if GlobalConfig != nil {
+		GlobalConfig.UseICSLiteEngine = enabled
+	}
+	if repo != nil {
+		repo.SetSetting("crawler_use_icslite_engine", strconv.FormatBool(enabled))
+	}
 }
 
 // SplitCustomWSOrigins 解析逗号或分号分隔的自定义 WS Origin 主机列表

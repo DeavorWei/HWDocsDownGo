@@ -35,21 +35,41 @@ const (
 
 var reURLNID = regexp.MustCompile(`(?i)[?&]nid=([^&]+)`)
 
+// FlexString 兼容华为 icsliteweb 接口中同一字段既可能为字符串又可能为数字的 JSON 结构
+type FlexString string
+
+func (f *FlexString) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*f = ""
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var str string
+		if err := json.Unmarshal(data, &str); err == nil {
+			*f = FlexString(str)
+			return nil
+		}
+	}
+	*f = FlexString(strings.Trim(s, `"`))
+	return nil
+}
+
 // ICSLiteNetworkInfo 对应 ICSLite NetworkInfoDto（网元关联文档包）
 type ICSLiteNetworkInfo struct {
-	ProductName    string `json:"productName"`
-	ProductVersion string `json:"productVersion"`
-	ProjectID      string `json:"projectId"`
-	LibName        string `json:"libName"`
-	LibVersion     string `json:"libVersion"`
-	Lang           string `json:"lang"`
-	PackageSize    string `json:"packageSize"`
-	IssueDate      string `json:"issueDate"`
-	DocDownloadURL string `json:"docDownloadUrl"`
-	Place          string `json:"place"`
-	OnlineURL      string `json:"onlineUrl"`
-	UpdateType     string `json:"updateType"`
-	LibID          string `json:"libId"`
+	ProductName    string     `json:"productName"`
+	ProductVersion string     `json:"productVersion"`
+	ProjectID      string     `json:"projectId"`
+	LibName        string     `json:"libName"`
+	LibVersion     string     `json:"libVersion"`
+	Lang           string     `json:"lang"`
+	PackageSize    FlexString `json:"packageSize"`
+	IssueDate      string     `json:"issueDate"`
+	DocDownloadURL string     `json:"docDownloadUrl"`
+	Place          string     `json:"place"`
+	OnlineURL      string     `json:"onlineUrl"`
+	UpdateType     FlexString `json:"updateType"`
+	LibID          string     `json:"libId"`
 }
 
 // ICSLiteLibInfo 对应 ICSLite LibInfoDto（HDX/HWICS 文档包）
@@ -61,14 +81,14 @@ type ICSLiteLibInfo struct {
 	LibID            string               `json:"libId"`
 	LibName          string               `json:"libName"`
 	LibVersion       string               `json:"libVersion"`
-	LibType          string               `json:"libType"`
+	LibType          FlexString           `json:"libType"`
 	IssueDate        string               `json:"issueDate"`
 	CustomerName     string               `json:"customerName"`
 	AutoUpdateToMe   string               `json:"autoUpdateToMe"`
 	AutoUpdateFromMe string               `json:"autoUpdateFromMe"`
-	UpdateType       string               `json:"updateType"`
-	UpgradeType      string               `json:"upgradeType"`
-	PackageSize      string               `json:"packageSize"`
+	UpdateType       FlexString           `json:"updateType"`
+	UpgradeType      FlexString           `json:"upgradeType"`
+	PackageSize      FlexString           `json:"packageSize"`
 	DocDownloadURL   string               `json:"docDownloadUrl"`
 	Place            string               `json:"place"`
 	OnlineURL        string               `json:"onlineUrl"`
@@ -374,6 +394,8 @@ func (c *ICSLiteClient) FetchDocInfos(ctx context.Context, prodName, prodVer, la
 				normalizeLibInfoPlace(&list[i])
 			}
 			return list, nil
+		} else {
+			return nil, fmt.Errorf("解析 ICSLite 文档包内层 JSON 失败: %w", err2)
 		}
 	}
 
@@ -518,7 +540,7 @@ func ConvertLibInfoToDoc(info ICSLiteLibInfo, domainType string) store.Document 
 		docType = "HDX"
 	}
 	var sizeBytes int64
-	if clean := strings.ReplaceAll(strings.TrimSpace(info.PackageSize), ",", ""); clean != "" {
+	if clean := strings.ReplaceAll(strings.TrimSpace(string(info.PackageSize)), ",", ""); clean != "" {
 		if v, err := strconv.ParseInt(clean, 10, 64); err == nil && v > 0 {
 			sizeBytes = v
 		}
@@ -567,19 +589,184 @@ func ConvertLibInfoToDoc(info ICSLiteLibInfo, domainType string) store.Document 
 
 // SaveLibInfosToRepo 将 ICSLiteLibInfo（含网元关联包）批量转换并入库
 func (c *ICSLiteClient) SaveLibInfosToRepo(items []ICSLiteLibInfo, domainType string) ([]store.Document, error) {
+	return c.SaveLibInfosForProduct(items, store.Product{}, "", "", domainType)
+}
+
+var (
+	reAllDigits = regexp.MustCompile(`^\d+$`)
+	reSplitSep  = regexp.MustCompile(`[&,/]+|\s+and\s+`)
+)
+
+func splitCompoundTokens(s string) []string {
+	parts := reSplitSep.Split(s, -1)
+	var out []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ResolveICSLiteCandidates 将企业网型号名解析为最多 8 个 icsliteweb 可命中的候选产品名
+func ResolveICSLiteCandidates(webProdName string, allProdNames []string) []string {
+	raw := strings.TrimSpace(webProdName)
+	if raw == "" {
+		return nil
+	}
+	if len(allProdNames) == 0 {
+		return []string{raw}
+	}
+
+	lowerRaw := strings.ToLower(raw)
+	for _, n := range allProdNames {
+		if strings.ToLower(strings.TrimSpace(n)) == lowerRaw {
+			return []string{n}
+		}
+	}
+
+	// 展开复合型号名（例如 "CloudEngine 12800&16800" 或 "CloudEngine 58&68&78&88&98"）
+	var terms []string
+	seenTerm := make(map[string]bool)
+	addTerm := func(t string) {
+		t = strings.TrimSpace(t)
+		lt := strings.ToLower(t)
+		if t != "" && !seenTerm[lt] {
+			seenTerm[lt] = true
+			terms = append(terms, t)
+		}
+	}
+	addTerm(raw)
+
+	if strings.ContainsAny(raw, "&,/") {
+		prefix := ""
+		rest := raw
+		if spIdx := strings.LastIndex(raw, " "); spIdx > 0 && strings.ContainsAny(raw[spIdx+1:], "&,/") {
+			prefix = strings.TrimSpace(raw[:spIdx])
+			rest = strings.TrimSpace(raw[spIdx+1:])
+		}
+		for _, tok := range splitCompoundTokens(rest) {
+			expanded := tok
+			if prefix != "" {
+				if reAllDigits.MatchString(tok) && len(tok) == 2 {
+					expanded = prefix + " " + tok + "00"
+				} else if !strings.Contains(strings.ToLower(tok), strings.ToLower(prefix)) {
+					expanded = prefix + " " + tok
+				}
+			}
+			addTerm(expanded)
+		}
+	}
+
+	const maxCandidates = 8
+	var matched []string
+	seenMatch := make(map[string]bool)
+	addMatch := func(name string) {
+		if len(matched) >= maxCandidates || seenMatch[name] {
+			return
+		}
+		seenMatch[name] = true
+		matched = append(matched, name)
+	}
+
+	// 1. 精确大小写不敏感匹配
+	for _, term := range terms {
+		lt := strings.ToLower(term)
+		for _, n := range allProdNames {
+			if strings.ToLower(strings.TrimSpace(n)) == lt {
+				addMatch(n)
+			}
+		}
+	}
+	// 2. 复合产品名整词包含匹配（如 "S7900" -> "S7700&S7900&S9700"）
+	for _, term := range terms {
+		lt := strings.ToLower(term)
+		for _, n := range allProdNames {
+			if len(matched) >= maxCandidates {
+				break
+			}
+			for _, part := range splitCompoundTokens(n) {
+				if strings.ToLower(part) == lt {
+					addMatch(n)
+					break
+				}
+			}
+		}
+	}
+	// 3. 前缀匹配（如 "CloudCampus" -> "CloudCampus Solution"）
+	if len(matched) < maxCandidates {
+		for _, term := range terms {
+			lt := strings.ToLower(term)
+			if len(lt) < 4 {
+				continue
+			}
+			for _, n := range allProdNames {
+				if len(matched) >= maxCandidates {
+					break
+				}
+				ln := strings.ToLower(strings.TrimSpace(n))
+				if strings.HasPrefix(ln, lt+" ") || strings.HasPrefix(ln, lt+"(") {
+					addMatch(n)
+				}
+			}
+		}
+	}
+
+	if len(matched) == 0 {
+		return []string{raw}
+	}
+	return matched
+}
+
+// SaveLibInfosForProduct 转换并绑定产品线/型号/版本维度后入库
+func (c *ICSLiteClient) SaveLibInfosForProduct(items []ICSLiteLibInfo, prod store.Product, lineName, catName, domainType string) ([]store.Document, error) {
 	if len(items) == 0 {
 		return []store.Document{}, nil
 	}
 	var docs []store.Document
-	seen := make(map[string]bool)
-	for _, item := range items {
-		d := ConvertLibInfoToDoc(item, domainType)
-		if !seen[d.NID] {
-			seen[d.NID] = true
+	var versions []store.Version
+	seenDoc := make(map[string]bool)
+	seenVer := make(map[string]bool)
+	now := time.Now()
+
+	appendDoc := func(info ICSLiteLibInfo) {
+		d := ConvertLibInfoToDoc(info, domainType)
+		if prod.ID != "" {
+			d.ProductID = prod.ID
+		}
+		if prod.Name != "" {
+			d.ProductName = prod.Name
+		}
+		if lineName != "" {
+			d.ProductLineName = lineName
+		}
+		if catName != "" {
+			d.CategoryName = catName
+		}
+		if prod.ID != "" && d.VersionName != "" {
+			d.VersionID = prod.ID + "_" + d.VersionName
+			if !seenVer[d.VersionID] {
+				seenVer[d.VersionID] = true
+				versions = append(versions, store.Version{
+					ID:        d.VersionID,
+					ProductID: prod.ID,
+					RawID:     d.VersionName,
+					Name:      d.VersionName,
+					CreatedAt: now,
+					UpdatedAt: now,
+				})
+			}
+		}
+		if !seenDoc[d.NID] {
+			seenDoc[d.NID] = true
 			docs = append(docs, d)
 		}
+	}
+
+	for _, item := range items {
+		appendDoc(item)
 		for _, net := range item.NetworkInfoList {
-			netInfo := ICSLiteLibInfo{
+			appendDoc(ICSLiteLibInfo{
 				ProductName:     net.ProductName,
 				ProductVersion:  net.ProductVersion,
 				ProjectID:       net.ProjectID,
@@ -593,12 +780,7 @@ func (c *ICSLiteClient) SaveLibInfosToRepo(items []ICSLiteLibInfo, domainType st
 				Place:           net.Place,
 				OnlineURL:       net.OnlineURL,
 				LibPlatFormType: "HWICS",
-			}
-			nd := ConvertLibInfoToDoc(netInfo, domainType)
-			if !seen[nd.NID] {
-				seen[nd.NID] = true
-				docs = append(docs, nd)
-			}
+			})
 		}
 	}
 
@@ -641,9 +823,58 @@ func (c *ICSLiteClient) SaveLibInfosToRepo(items []ICSLiteLibInfo, domainType st
 	}
 
 	if c.repo != nil {
+		if len(versions) > 0 {
+			if err := c.repo.UpsertVersions(versions); err != nil {
+				logger.Warn("ICSLite 写入版本记录失败", zap.String("product", prod.Name), zap.Error(err))
+			}
+		}
 		if err := c.repo.UpsertDocuments(docs); err != nil {
 			return nil, err
 		}
 	}
 	return docs, nil
+}
+
+// FetchDocInfosForProduct 面向爬虫中心的新引擎入口：自动解析候选产品名、拉取文档包并按产品维度入库
+func (c *ICSLiteClient) FetchDocInfosForProduct(ctx context.Context, prod store.Product, lineName, catName string) ([]store.Document, []string, error) {
+	allNames, _ := c.FetchProdNames(ctx)
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	candidates := ResolveICSLiteCandidates(prod.Name, allNames)
+	var merged []ICSLiteLibInfo
+	var matched []string
+	var lastErr error
+	seen := make(map[string]bool)
+
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, matched, ctx.Err()
+		}
+		items, err := c.FetchDocInfos(ctx, cand, "", "zh", "all")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(items) == 0 {
+			continue
+		}
+		matched = append(matched, cand)
+		for _, it := range items {
+			nid := stableNIDForLibInfo(it)
+			if !seen[nid] {
+				seen[nid] = true
+				merged = append(merged, it)
+			}
+		}
+	}
+
+	if len(merged) == 0 {
+		return nil, candidates, lastErr
+	}
+	docs, err := c.SaveLibInfosForProduct(merged, prod, lineName, catName, "all")
+	if err != nil {
+		return nil, matched, err
+	}
+	return docs, matched, nil
 }

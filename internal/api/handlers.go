@@ -382,17 +382,22 @@ func (h *ServerHandler) crawlerCallbacks() (func(string), func(int, int, string)
 // StartCrawl 启动在线爬虫（支持全量、大类、产品线、产品系列或单个型号）
 func (h *ServerHandler) StartCrawl(c *gin.Context) {
 	var req struct {
-		CategoryID string `json:"categoryId"`
-		LineID     string `json:"lineId"`
-		Series     string `json:"series"`
-		ProductID  string `json:"productId"`
+		CategoryID       string `json:"categoryId"`
+		LineID           string `json:"lineId"`
+		Series           string `json:"series"`
+		ProductID        string `json:"productId"`
+		UseICSLiteEngine *bool  `json:"useIcsLiteEngine"`
 	}
 	c.ShouldBindJSON(&req)
+	if req.UseICSLiteEngine != nil {
+		config.SetUseICSLiteEngine(h.repo, *req.UseICSLiteEngine)
+	}
 	logger.Info("API 接收到启动爬虫请求",
 		zap.String("categoryId", req.CategoryID),
 		zap.String("lineId", req.LineID),
 		zap.String("series", req.Series),
 		zap.String("productId", req.ProductID),
+		zap.Bool("useIcsLiteEngine", config.GetConfig().UseICSLiteEngine),
 	)
 
 	onLog, onProgress := h.crawlerCallbacks()
@@ -434,6 +439,20 @@ func (h *ServerHandler) ContinueCrawl(c *gin.Context) {
 		return
 	}
 	success(c, "已从当前断点继续爬取")
+}
+
+// SetCrawlEngineMode 切换爬虫中心“优先使用 ICSLite 新引擎”开关
+func (h *ServerHandler) SetCrawlEngineMode(c *gin.Context) {
+	var req struct {
+		UseICSLiteEngine bool `json:"useIcsLiteEngine"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, 400, "参数格式错误")
+		return
+	}
+	config.SetUseICSLiteEngine(h.repo, req.UseICSLiteEngine)
+	logger.Info("API 切换爬虫引擎模式", zap.Bool("useIcsLiteEngine", req.UseICSLiteEngine))
+	success(c, h.crawlerEngine.GetStatus())
 }
 
 // GetCrawlStatus 获取爬虫运行状态
@@ -503,6 +522,7 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 		RemainOriginZip    *bool  `json:"remainOriginZip"`
 		CompatICSLitePort  *bool  `json:"compatIcsLitePort"`
 		CustomWSOrigins    *string `json:"customWsOrigins"`
+		UseICSLiteEngine   *bool   `json:"useIcsLiteEngine"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		logger.Warn("API 更新配置失败: 参数解析错误", zap.Error(err))
@@ -543,6 +563,9 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 		wsOrigins = *req.CustomWSOrigins
 	}
 	config.UpdateExtendedSettings(h.repo, rateLimit, cpuThrottle, autoExtract, remainOrigin, compatPort, wsOrigins)
+	if req.UseICSLiteEngine != nil {
+		config.SetUseICSLiteEngine(h.repo, *req.UseICSLiteEngine)
+	}
 
 	if h.downManager != nil {
 		h.downManager.SetRateLimitKBps(rateLimit)

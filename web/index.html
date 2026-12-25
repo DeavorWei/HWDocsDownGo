@@ -1422,6 +1422,48 @@
                 </div>
               </div>
 
+              <!-- 爬虫新引擎切换开关（默认开启） -->
+              <div
+                class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border transition"
+                :class="useIcsLiteEngine ? 'bg-emerald-50/70 border-emerald-200' : 'bg-slate-50 border-slate-200'"
+              >
+                <div class="space-y-0.5">
+                  <div class="flex items-center gap-2">
+                    <i
+                      class="fa-solid fa-bolt text-xs"
+                      :class="useIcsLiteEngine ? 'text-emerald-600' : 'text-slate-400'"
+                    ></i>
+                    <span class="text-xs font-bold text-slate-800">使用新引擎（优先 ICSLite 接口避开 WSF）</span>
+                    <span
+                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                      :class="useIcsLiteEngine ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'"
+                    >
+                      {{ useIcsLiteEngine ? '已开启' : '已关闭' }}
+                    </span>
+                  </div>
+                  <p class="text-[11px] text-slate-500">
+                    {{
+                      useIcsLiteEngine
+                        ? '按产品线爬完型号名后，优先调用 /icsliteweb/api/clientdocinfo/getdocinfos 拉取文档包（免 WSF 校验、自带直链）；未命中时自动回退网页接口。'
+                        : '已关闭新引擎，所有产品型号均直接使用华为官网网页接口（supportgateway）请求。'
+                    }}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  @click="toggleCrawlEngineMode"
+                  role="switch"
+                  :aria-checked="useIcsLiteEngine"
+                  class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+                  :class="useIcsLiteEngine ? 'bg-emerald-600' : 'bg-slate-300'"
+                >
+                  <span
+                    class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                    :class="useIcsLiteEngine ? 'translate-x-5' : 'translate-x-0'"
+                  ></span>
+                </button>
+              </div>
+
               <!-- 按层级定向爬取操作卡片（支持大类、产品线、产品型号三级联动） -->
               <div
                 class="p-5 rounded-xl bg-slate-50 border border-slate-200 space-y-4"
@@ -2638,6 +2680,7 @@
             remainOriginZip: true,
             compatIcsLitePort: true,
             customWsOrigins: "",
+            useIcsLiteEngine: true,
           });
           const configForm = ref({
             downloadDir: "",
@@ -2654,7 +2697,9 @@
             remainOriginZip: true,
             compatIcsLitePort: true,
             customWsOrigins: "",
+            useIcsLiteEngine: true,
           });
+          const useIcsLiteEngine = ref(true);
 
           // ---------------- Phase 2: 认证、浏览器接管、回收站、导出 ----------------
           const authStatus = ref({ loggedIn: false, userName: "", deviceId: "" });
@@ -3417,12 +3462,39 @@
           };
 
           // ---------------- 爬虫中心 ----------------
+          const toggleCrawlEngineMode = async () => {
+            const nextVal = !useIcsLiteEngine.value;
+            try {
+              const res = await fetch("/api/crawl/engine-mode", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ useIcsLiteEngine: nextVal }),
+              }).then((r) => r.json());
+              if (res.code === 0) {
+                useIcsLiteEngine.value = nextVal;
+                config.value.useIcsLiteEngine = nextVal;
+                configForm.value.useIcsLiteEngine = nextVal;
+                showToast(
+                  nextVal
+                    ? "已开启新引擎：优先通过 ICSLite 接口拉取文档包避开 WSF"
+                    : "已切换为纯网页接口模式",
+                );
+              } else {
+                showToast(res.message || "切换引擎模式失败", "error");
+              }
+            } catch (e) {
+              showToast("切换引擎模式失败: " + e.message, "error");
+            }
+          };
+
           const startFullCrawl = async () => {
             try {
               const res = await fetch("/api/crawl/start", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({}),
+                body: JSON.stringify({
+                  useIcsLiteEngine: useIcsLiteEngine.value,
+                }),
               }).then((r) => r.json());
               if (res.code === 0) {
                 crawlerBlocked.value = false;
@@ -3481,6 +3553,7 @@
                   lineId: crawlerScope.value.lineId,
                   series: crawlerScope.value.series,
                   productId: crawlerScope.value.productId,
+                  useIcsLiteEngine: useIcsLiteEngine.value,
                 }),
               }).then((r) => r.json());
               if (res.code === 0) {
@@ -3534,6 +3607,9 @@
               if (res.code === 0 && res.data) {
                 config.value = res.data;
                 configForm.value = { ...res.data };
+                if (typeof res.data.useIcsLiteEngine === "boolean") {
+                  useIcsLiteEngine.value = res.data.useIcsLiteEngine;
+                }
               }
             } catch (e) {
               console.error(e);
@@ -3925,6 +4001,9 @@
               );
               if (res.code === 0 && res.data) {
                 crawlerRunning.value = res.data.isBusy;
+                if (typeof res.data.useIcsLiteEngine === "boolean") {
+                  useIcsLiteEngine.value = res.data.useIcsLiteEngine;
+                }
                 if (res.data.paused) {
                   crawlerBlocked.value = true;
                   if (!crawlerBlockedMsg.value) {
@@ -3983,6 +4062,8 @@
             crawlerSeriesList,
             filteredCrawlerProducts,
             canStartScopedCrawl,
+            useIcsLiteEngine,
+            toggleCrawlEngineMode,
             crawlerTargetDesc,
             scopedCrawlButtonText,
             crawlerLogs,

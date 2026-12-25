@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
+
+	"hwdocsdown/internal/store"
 )
 
 func TestSuggestProdNames(t *testing.T) {
@@ -123,5 +126,95 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 	offRes, err := client.CheckDocsOffline(ctx, items)
 	if err != nil || len(offRes) != 12 {
 		t.Fatalf("CheckDocsOffline expected 12 results, got %d err=%v", len(offRes), err)
+	}
+}
+
+func TestResolveICSLiteCandidates(t *testing.T) {
+	all := []string{
+		"CloudEngine 12800",
+		"CloudEngine 16800",
+		"CloudEngine 5800",
+		"CloudEngine 6800",
+		"CloudEngine 7800",
+		"CloudEngine 8800",
+		"CloudEngine 9800",
+		"S7700&S7900&S9700",
+		"CloudCampus Solution",
+		"S9300",
+	}
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"S9300", "S9300"},
+		{"CloudEngine 12800&16800", "CloudEngine 12800"},
+		{"CloudEngine 58&68&78&88&98", "CloudEngine 5800"},
+		{"S7900", "S7700&S7900&S9700"},
+		{"CloudCampus", "CloudCampus Solution"},
+	}
+	for _, tc := range cases {
+		got := ResolveICSLiteCandidates(tc.in, all)
+		found := false
+		for _, c := range got {
+			if c == tc.want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("ResolveICSLiteCandidates(%q) = %v, expected to include %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFetchDocInfosNumericPackageSizeAndProductSave(t *testing.T) {
+	db, err := store.InitDB(filepath.Join(t.TempDir(), "ics.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		defer sqlDB.Close()
+	}
+	repo := store.NewRepository(db)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/icsliteweb/api/clientdocinfo/getprodnames":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"code": 0,
+				"data": []string{"CloudEngine 12800", "CloudEngine 16800"},
+			})
+		case "/icsliteweb/api/clientdocinfo/getdocinfos":
+			if r.URL.Query().Get("prodname") == "CloudEngine 12800" {
+				inner := `[{"productName":"CloudEngine 12800, 12800E","productVersion":"V200R019C10","libId":"31180BRW","libName":"CE12800 产品文档","libPlatFormType":"hdx","libType":"0","libVersion":"13","lang":"zh","packageSize":234967737,"issueDate":"2023-07-28 00:00:00","docDownloadUrl":"https://download.huawei.com/edownload/e/download.do?actionFlag=download&partNo=6001&mid=SUPE_DOC&nid=EDOC1100136527","place":"/CE12800.hdx","networkInfoList":[]}]`
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "msg": "SUCCESS", "data": inner})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "msg": "SUCCESS", "data": "[]"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewICSLiteClient(NewHttpClient(), repo)
+	client.SetBaseURL(ts.URL)
+
+	prod := store.Product{ID: "P12800", ProductLineID: "L_SW", Name: "CloudEngine 12800&16800"}
+	docs, matched, err := client.FetchDocInfosForProduct(context.Background(), prod, "交换机", "企业网络")
+	if err != nil {
+		t.Fatalf("FetchDocInfosForProduct failed: %v", err)
+	}
+	if len(docs) != 1 || len(matched) != 1 || matched[0] != "CloudEngine 12800" {
+		t.Fatalf("unexpected docs/matched: len=%d matched=%v", len(docs), matched)
+	}
+	if docs[0].FileSizeBytes != 234967737 || docs[0].ProductID != "P12800" || docs[0].ProductLineName != "交换机" || docs[0].CategoryName != "企业网络" || docs[0].VersionID != "P12800_V200R019C10" {
+		t.Fatalf("unexpected mapped document: %+v", docs[0])
+	}
+	_, vers, err := repo.GetSubModelsAndVersions("P12800")
+	if err != nil || len(vers) != 1 || vers[0].Name != "V200R019C10" {
+		t.Fatalf("expected version row persisted, got %+v err=%v", vers, err)
 	}
 }

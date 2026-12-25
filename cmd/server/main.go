@@ -131,6 +131,7 @@ func main() {
 	docCrawler := crawler.NewDocCrawler(httpClient, repo)
 	icsLiteClient := crawler.NewICSLiteClient(httpClient, repo)
 	crawlerEngine := crawler.NewCrawlerEngine(catCrawler, docCrawler, repo)
+	crawlerEngine.SetICSLiteClient(icsLiteClient)
 
 	houpCertMgr := houp.NewCertManager(repo, uniportalAuth.GetStatus().DeviceID)
 	houpCertMgr.SetHTTPClient(&http.Client{

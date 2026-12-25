@@ -81,6 +81,7 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 		apiGroup.POST("/crawl/start", h.StartCrawl)
 		apiGroup.POST("/crawl/stop", h.StopCrawl)
 		apiGroup.POST("/crawl/continue", h.ContinueCrawl)
+		apiGroup.POST("/crawl/engine-mode", h.SetCrawlEngineMode)
 		apiGroup.GET("/crawl/status", h.GetCrawlStatus)
 		apiGroup.GET("/category-sync/status", h.GetCategorySyncStatus)
 		apiGroup.POST("/category-sync/start", h.StartCategorySync)

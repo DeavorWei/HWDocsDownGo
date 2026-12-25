@@ -49,15 +49,16 @@ type CrawlCheckpoint struct {
 	SavedAt            time.Time           `json:"savedAt,omitempty"`
 }
 
-// CrawlEngineStatus 爬虫引擎运行状态（供前端刷新页面后恢复暂停/继续界面）
+// CrawlEngineStatus 爬虫引擎运行状态（供前端刷新页面后恢复暂停/继续界面与引擎模式）
 type CrawlEngineStatus struct {
-	IsBusy          bool   `json:"isBusy"`
-	Paused          bool   `json:"paused"`
-	Blocked         bool   `json:"blocked"`
-	BlockedReason   string `json:"blockedReason,omitempty"`
-	CanContinue     bool   `json:"canContinue"`
-	PendingProducts int    `json:"pendingProducts"`
-	RemainingLines  int    `json:"remainingLines"`
+	IsBusy           bool   `json:"isBusy"`
+	Paused           bool   `json:"paused"`
+	Blocked          bool   `json:"blocked"`
+	BlockedReason    string `json:"blockedReason,omitempty"`
+	CanContinue      bool   `json:"canContinue"`
+	PendingProducts  int    `json:"pendingProducts"`
+	RemainingLines   int    `json:"remainingLines"`
+	UseICSLiteEngine bool   `json:"useIcsLiteEngine"`
 }
 
 type engineState int
@@ -69,17 +70,97 @@ const (
 )
 
 type CrawlerEngine struct {
-	catCrawler *CategoryCrawler
-	docCrawler *DocCrawler
-	repo       *store.Repository
-	state      engineState
-	mu         sync.Mutex
-	cancelFunc context.CancelFunc
-	checkpoint *CrawlCheckpoint
-	onFinished func(success bool, msg string)
-	onBlocked  func(reason string)
-	limiter    *AdaptiveRateLimiter
-	shutdown   bool
+	catCrawler    *CategoryCrawler
+	docCrawler    *DocCrawler
+	icsLiteClient *ICSLiteClient
+	repo          *store.Repository
+	state         engineState
+	mu            sync.Mutex
+	cancelFunc    context.CancelFunc
+	checkpoint    *CrawlCheckpoint
+	onFinished    func(success bool, msg string)
+	onBlocked     func(reason string)
+	limiter       *AdaptiveRateLimiter
+	shutdown      bool
+}
+
+// SetICSLiteClient 注入 ICSLite 新引擎客户端（开启新引擎开关后优先调用免 WSF 接口）
+func (e *CrawlerEngine) SetICSLiteClient(c *ICSLiteClient) {
+	e.mu.Lock()
+	e.icsLiteClient = c
+	e.mu.Unlock()
+}
+
+func (e *CrawlerEngine) activeEngineLabel() string {
+	e.mu.Lock()
+	hasICS := e.icsLiteClient != nil
+	e.mu.Unlock()
+	if config.GetConfig().UseICSLiteEngine && hasICS {
+		return "ICSLite 新引擎优先（免 WSF，未命中自动回退网页接口）"
+	}
+	return "纯网页接口模式（supportgateway）"
+}
+
+func (e *CrawlerEngine) fetchProductDocsWithStrategy(
+	workerCtx context.Context,
+	prod store.Product,
+	lineName, catName, workerTag string,
+	send func(string, ...interface{}),
+) (docs []store.Document, viaICSLite bool, subErr error, docErr error) {
+	e.mu.Lock()
+	icsClient := e.icsLiteClient
+	e.mu.Unlock()
+
+	if config.GetConfig().UseICSLiteEngine && icsClient != nil {
+		icsDocs, matched, icsErr := icsClient.FetchDocInfosForProduct(workerCtx, prod, lineName, catName)
+		if workerCtx.Err() != nil {
+			return nil, true, nil, workerCtx.Err()
+		}
+		if len(icsDocs) > 0 {
+			logger.Info(fmt.Sprintf("%s ⚡ 型号 [%s] 通过 ICSLite 新引擎入库 %d 篇文档包", workerTag, prod.Name, len(icsDocs)),
+				zap.String("product", prod.Name),
+				zap.Strings("matchedNames", matched),
+				zap.Int("docCount", len(icsDocs)),
+			)
+			return icsDocs, true, nil, nil
+		}
+		if icsErr != nil {
+			logger.Debug(fmt.Sprintf("%s 型号 [%s] ICSLite 查询异常，回退网页接口", workerTag, prod.Name), zap.Error(icsErr))
+		}
+		if send != nil {
+			send("   %s ↩️ 型号 [%s] ICSLite 新引擎未匹配到文档包，自动回退网页接口...", workerTag, prod.Name)
+		}
+	}
+
+	if _, _, sErr := e.catCrawler.FetchSubModelsAndVersionsWithContext(workerCtx, prod.ID); sErr != nil {
+		if workerCtx.Err() != nil || IsWsfCheckError(sErr) {
+			return nil, false, sErr, nil
+		}
+		subErr = sErr
+		logger.Warn(fmt.Sprintf("%s 型号 [%s] 子型号与版本抓取失败: %v", workerTag, prod.Name, sErr))
+	}
+
+	const maxTaskRetries = 2
+	for taskAttempt := 1; taskAttempt <= maxTaskRetries; taskAttempt++ {
+		docs, docErr = e.docCrawler.FetchDocsByProductWithContext(workerCtx, prod, lineName, catName)
+		if docErr == nil || IsWsfCheckError(docErr) || workerCtx.Err() != nil {
+			break
+		}
+		if taskAttempt < maxTaskRetries {
+			backoff := time.Duration(taskAttempt*1500) * time.Millisecond
+			logger.Warn(fmt.Sprintf("%s 抓取型号文档异常，执行退避后重试 (%d/%d)", workerTag, taskAttempt, maxTaskRetries),
+				zap.String("product", prod.Name),
+				zap.Duration("backoff", backoff),
+				zap.Error(docErr),
+			)
+			select {
+			case <-workerCtx.Done():
+				return nil, false, subErr, workerCtx.Err()
+			case <-time.After(backoff):
+			}
+		}
+	}
+	return docs, false, subErr, docErr
 }
 
 func NewCrawlerEngine(catCrawler *CategoryCrawler, docCrawler *DocCrawler, repo *store.Repository) *CrawlerEngine {
@@ -147,7 +228,8 @@ func (e *CrawlerEngine) GetStatus() CrawlEngineStatus {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st := CrawlEngineStatus{
-		IsBusy: e.state != stateIdle,
+		IsBusy:           e.state != stateIdle,
+		UseICSLiteEngine: config.GetConfig().UseICSLiteEngine,
 	}
 	if e.state == statePausedBlocked && e.checkpoint != nil {
 		st.Paused = true
@@ -408,33 +490,26 @@ func (e *CrawlerEngine) executeSingleProduct(
 		onProgress(1, 1, fmt.Sprintf("型号: %s ([爬虫-1])", prod.Name))
 	}
 
-	if _, _, subErr := e.catCrawler.FetchSubModelsAndVersionsWithContext(workerCtx, prod.ID); subErr != nil {
-		if ctx.Err() != nil {
-			send("🛑 爬虫任务已被用户手动停止")
-			return stoppedOutcome()
-		}
-		if IsWsfCheckError(subErr) {
-			return e.singleProductBlockedOutcome(scope, prod, lineName, send)
-		}
-		logger.Warn("[爬虫-1] 获取子型号与版本失败", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.Error(subErr))
+	docs, viaICS, subErr, err := e.fetchProductDocsWithStrategy(workerCtx, prod, lineName, "", "[爬虫-1]", send)
+	if ctx.Err() != nil {
+		send("🛑 爬虫任务已被用户手动停止")
+		return stoppedOutcome()
 	}
-
-	docs, err := e.docCrawler.FetchDocsByProductWithContext(workerCtx, prod, lineName, "")
+	if IsWsfCheckError(subErr) || IsWsfCheckError(err) {
+		return e.singleProductBlockedOutcome(scope, prod, lineName, send)
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			send("🛑 爬虫任务已被用户手动停止")
-			return stoppedOutcome()
-		}
-		if IsWsfCheckError(err) {
-			return e.singleProductBlockedOutcome(scope, prod, lineName, send)
-		}
 		logger.Error("[爬虫-1] 抓取型号文档异常", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.Error(err))
 		send("⚠️ [爬虫-1] 抓取型号 [%s] 文档异常: %v", prod.Name, err)
 		return failedOutcome("抓取文档异常")
 	}
 
-	logger.Info("[爬虫-1] 型号定向爬取完成", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.Int("docCount", len(docs)))
-	send("🎉 [爬虫-1] 产品型号 [%s] 爬取完成！共入库 %d 篇产品文档", prod.Name, len(docs))
+	if viaICS {
+		send("🎉 [爬虫-1] ⚡ 产品型号 [%s] 通过 ICSLite 新引擎完成！共入库 %d 篇文档包（免 WSF）", prod.Name, len(docs))
+	} else {
+		send("🎉 [爬虫-1] 产品型号 [%s] 爬取完成！共入库 %d 篇产品文档", prod.Name, len(docs))
+	}
+	logger.Info("[爬虫-1] 型号定向爬取完成", zap.Int("workerId", 1), zap.String("product", prod.Name), zap.Bool("viaICSLite", viaICS), zap.Int("docCount", len(docs)))
 	return finishedOutcome("产品型号爬取完成")
 }
 
@@ -1033,60 +1108,27 @@ func (e *CrawlerEngine) crawlProductsConcurrent(
 				)
 
 				workerCtx := WithWorkerContext(ctx, workerID)
-				if _, _, subErr := e.catCrawler.FetchSubModelsAndVersionsWithContext(workerCtx, prod.ID); subErr != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					if IsWsfCheckError(subErr) {
-						reportWsf(workerTag, prod, workerID)
-						return
-					}
-					logger.Warn(fmt.Sprintf("%s 型号 [%s] 子型号与版本抓取失败: %v", workerTag, prod.Name, subErr))
-				}
-
-				// 抓取文档（支持在遇到 429 等可重试错误时自动退避重试，防止因并发瞬态丢任务）
-				var docs []store.Document
-				var err error
-				const maxTaskRetries = 2
-				for taskAttempt := 1; taskAttempt <= maxTaskRetries; taskAttempt++ {
-					docs, err = e.docCrawler.FetchDocsByProductWithContext(workerCtx, prod, task.lineName, task.catName)
-					if err == nil {
-						break
-					}
-					if IsWsfCheckError(err) || ctx.Err() != nil {
-						break
-					}
-					// 若遇到限流或临时错误且还有重试机会，等待自适应退避后局部重试
-					if taskAttempt < maxTaskRetries {
-						backoff := time.Duration(taskAttempt*1500) * time.Millisecond
-						logger.Warn(fmt.Sprintf("%s 抓取型号文档异常，执行退避后重试 (%d/%d)", workerTag, taskAttempt, maxTaskRetries),
-							zap.String("product", prod.Name),
-							zap.Duration("backoff", backoff),
-							zap.Error(err),
-						)
-						select {
-						case <-ctx.Done():
-							return
-						case <-time.After(backoff):
-						}
-					}
-				}
-
+				docs, viaICS, subErr, err := e.fetchProductDocsWithStrategy(workerCtx, prod, task.lineName, task.catName, workerTag, send)
 				if ctx.Err() != nil {
+					return
+				}
+				if IsWsfCheckError(subErr) || IsWsfCheckError(err) {
+					reportWsf(workerTag, prod, workerID)
 					return
 				}
 
 				if err == nil && len(docs) > 0 {
 					atomic.AddInt64(&totalDocsCount, int64(len(docs)))
-					send("   %s 📄 型号 [%s] 发现并入库 %d 篇产品文档", workerTag, prod.Name, len(docs))
-					logger.Info(fmt.Sprintf("%s 📄 型号 [%s] 发现并入库 %d 篇产品文档", workerTag, prod.Name, len(docs)),
-						zap.Int("workerId", workerID),
-						zap.String("product", prod.Name),
-						zap.Int("docCount", len(docs)),
-					)
-				} else if IsWsfCheckError(err) {
-					reportWsf(workerTag, prod, workerID)
-					return
+					if viaICS {
+						send("   %s ⚡ 型号 [%s] 通过 ICSLite 新引擎发现并入库 %d 篇文档包（免 WSF）", workerTag, prod.Name, len(docs))
+					} else {
+						send("   %s 📄 型号 [%s] 发现并入库 %d 篇产品文档", workerTag, prod.Name, len(docs))
+						logger.Info(fmt.Sprintf("%s 📄 型号 [%s] 发现并入库 %d 篇产品文档", workerTag, prod.Name, len(docs)),
+							zap.Int("workerId", workerID),
+							zap.String("product", prod.Name),
+							zap.Int("docCount", len(docs)),
+						)
+					}
 				} else if err != nil {
 					logger.Warn(fmt.Sprintf("%s 型号 [%s] 抓取文档失败: %v", workerTag, prod.Name, err))
 				}
@@ -1146,7 +1188,7 @@ func (e *CrawlerEngine) StartFullCrawl(onLog func(string), onProgress func(curre
 	if cfg := config.GetConfig(); cfg.CrawlerThreads > 0 {
 		threads = cfg.CrawlerThreads
 	}
-	logger.Info("启动全量深度文档爬取任务", zap.Int("crawlerThreads", threads))
+	logger.Info("启动全量深度文档爬取任务", zap.Int("crawlerThreads", threads), zap.String("engineMode", e.activeEngineLabel()))
 	e.resetLimiterFromConfig()
 
 	logger.SafeGo("full-crawl-main", func() {
@@ -1157,6 +1199,7 @@ func (e *CrawlerEngine) StartFullCrawl(onLog func(string), onProgress func(curre
 				onLog(msg)
 			}
 		}
+		send("⚙️ 当前爬虫引擎模式: %s", e.activeEngineLabel())
 		outcome := e.executeFullCrawl(ctx, CrawlScope{}, send, onProgress)
 		if ctx.Err() != nil && outcome.kind == outcomeBlocked {
 			outcome = stoppedOutcome()
@@ -1200,6 +1243,7 @@ func (e *CrawlerEngine) StartScopedCrawl(
 		zap.String("series", series),
 		zap.String("productId", productID),
 		zap.Int("crawlerThreads", threads),
+		zap.String("engineMode", e.activeEngineLabel()),
 	)
 	e.resetLimiterFromConfig()
 
@@ -1211,6 +1255,7 @@ func (e *CrawlerEngine) StartScopedCrawl(
 				onLog(msg)
 			}
 		}
+		send("⚙️ 当前爬虫引擎模式: %s", e.activeEngineLabel())
 		outcome := e.executeScope(ctx, scope, send, onProgress)
 		if ctx.Err() != nil && outcome.kind == outcomeBlocked {
 			outcome = stoppedOutcome()
@@ -1252,6 +1297,7 @@ func (e *CrawlerEngine) Continue(onLog func(string), onProgress func(current, to
 				onLog(msg)
 			}
 		}
+		send("⚙️ 当前爬虫引擎模式: %s", e.activeEngineLabel())
 		outcome := e.executeCheckpoint(ctx, cp, send, onProgress)
 		if ctx.Err() != nil && outcome.kind == outcomeBlocked {
 			outcome = stoppedOutcome()
