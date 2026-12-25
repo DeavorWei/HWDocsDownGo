@@ -109,6 +109,18 @@
           </button>
 
           <button
+            @click="activeTab = 'icslite'"
+            :class="activeTab === 'icslite' ? 'bg-red-600 text-white font-medium shadow-md shadow-red-600/20' : 'hover:bg-slate-800 text-slate-300'"
+            class="w-full flex items-center px-3 py-2.5 rounded-lg text-sm transition-all duration-150 group"
+          >
+            <i
+              class="fa-solid fa-bolt w-5 text-center mr-3"
+              :class="activeTab === 'icslite' ? 'text-white' : 'text-slate-400 group-hover:text-white'"
+            ></i>
+            <span>ICSLite 直查</span>
+          </button>
+
+          <button
             @click="activeTab = 'downloads'"
             :class="activeTab === 'downloads' ? 'bg-red-600 text-white font-medium shadow-md shadow-red-600/20' : 'hover:bg-slate-800 text-slate-300'"
             class="w-full flex items-center px-3 py-2.5 rounded-lg text-sm transition-all duration-150 group"
@@ -942,11 +954,16 @@
                       >
                         <i class="fa-solid fa-bolt mr-1 animate-pulse"></i>{{ task.speedStr || '0 KB/s' }}
                       </div>
-                      <div v-else-if="task.status === 2" class="text-emerald-600 flex items-center font-sans font-medium">
-                        <i class="fa-solid fa-circle-check mr-1 text-[11px]"></i>已完成
+                      <div v-else-if="task.status === 2" class="text-emerald-600 flex items-center gap-2 font-sans font-medium">
+                        <span><i class="fa-solid fa-circle-check mr-1 text-[11px]"></i>已完成</span>
+                        <span v-if="task.verifyStatus === 'verified'" class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]" :title="'SHA256: ' + (task.sha256 || '')">
+                          <i class="fa-solid fa-shield-halved mr-0.5"></i>校验通过
+                        </span>
                       </div>
-                      <div v-else-if="task.status === 3" class="text-rose-500 font-sans flex items-center bg-rose-50 px-2 py-0.5 rounded border border-rose-200/60 max-w-md truncate" :title="task.errorMsg">
-                        <i class="fa-solid fa-circle-exclamation mr-1 text-[11px] flex-shrink-0"></i>{{ task.errorMsg || '下载失败' }}
+                      <div v-else-if="task.status === 3" class="text-rose-600 font-sans flex items-center gap-2 bg-rose-50 px-2 py-0.5 rounded border border-rose-200/60 max-w-xl truncate" :title="task.errorMsg">
+                        <span v-if="task.errorCode" class="px-1 rounded bg-rose-200/70 text-rose-800 font-mono text-[10px]">{{ task.errorCode }}</span>
+                        <span class="truncate"><i class="fa-solid fa-circle-exclamation mr-1 text-[11px] flex-shrink-0"></i>{{ task.errorMsg || '下载失败' }}</span>
+                        <button v-if="task.redirectUrl" @click="openRedirectLink(task.redirectUrl)" class="text-blue-600 hover:underline flex-shrink-0 text-[11px] cursor-pointer">前往处理</button>
                       </div>
                     </div>
                   </div>
@@ -1038,7 +1055,153 @@
                     >
                     篇
                   </p>
+                  <p v-if="lastScanResult.parsedLibrariesCount !== undefined">
+                    📦 解析本地 HDX/HWICS 文档库元数据:
+                    <strong class="text-blue-600">{{ lastScanResult.parsedLibrariesCount }}</strong> 个
+                  </p>
                 </div>
+              </div>
+
+              <!-- 本地解析出的 HDX/HWICS 文档库列表 -->
+              <div class="border-t border-slate-100 pt-4 space-y-3">
+                <div class="flex items-center justify-between">
+                  <h4 class="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    已解析的本地 HDX / HWICS 文档库（profile.xml）
+                  </h4>
+                  <button @click="loadLocalLibraries" class="text-xs text-blue-600 hover:underline cursor-pointer">
+                    <i class="fa-solid fa-rotate mr-1"></i>刷新列表
+                  </button>
+                </div>
+                <div v-if="localLibraries.length === 0" class="text-xs text-slate-400 bg-slate-50 p-4 rounded-lg text-center">
+                  暂无已解析的本地 .hdx / .hwics 包，点击右上角【立即扫描本地目录】开始识别。
+                </div>
+                <div v-else class="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table class="min-w-full text-xs text-left">
+                    <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                      <tr>
+                        <th class="px-3 py-2">格式</th>
+                        <th class="px-3 py-2">产品名称</th>
+                        <th class="px-3 py-2">文档名称</th>
+                        <th class="px-3 py-2">产品版本</th>
+                        <th class="px-3 py-2">修订号</th>
+                        <th class="px-3 py-2">发布日期</th>
+                        <th class="px-3 py-2">LibID</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      <tr v-for="lib in localLibraries" :key="lib.id" class="hover:bg-slate-50">
+                        <td class="px-3 py-2">
+                          <span :class="getDocTypeBadgeClass(lib.format)" class="px-1.5 py-0.5 rounded font-bold">{{ lib.format }}</span>
+                        </td>
+                        <td class="px-3 py-2 font-medium text-slate-800">{{ lib.productName || '-' }}</td>
+                        <td class="px-3 py-2 text-slate-700 max-w-xs truncate" :title="lib.libName">{{ lib.libName || lib.fileName }}</td>
+                        <td class="px-3 py-2 font-mono text-slate-600">{{ lib.productVersion || '-' }}</td>
+                        <td class="px-3 py-2 font-mono text-slate-600">{{ lib.libVersion || '-' }}</td>
+                        <td class="px-3 py-2 font-mono text-slate-500">{{ lib.issueDate || '-' }}</td>
+                        <td class="px-3 py-2 font-mono text-slate-400">{{ lib.libId || '-' }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- =================== TAB: ICSLite 官方接口直查 =================== -->
+          <div v-if="activeTab === 'icslite'" class="space-y-4">
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 space-y-5">
+              <div>
+                <h3 class="text-base font-bold text-slate-800">ICSLite 官方文档接口直查（企业网 + 运营商双域）</h3>
+                <p class="text-xs text-slate-500 mt-1">
+                  调用官方 /icsliteweb/api/clientdocinfo/* 集群：输入产品名实时联想，直取 HDX/HWICS 文档包与直链（自动规避 supportgateway 拦截）。
+                </p>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
+                <div class="md:col-span-2 relative">
+                  <label class="block text-xs font-medium text-slate-600 mb-1">产品名称（支持模糊联想）</label>
+                  <input
+                    v-model="icsQuery.productName"
+                    @input="debounceICSLiteSuggest"
+                    placeholder="如 CloudEngine 6800 / NetEngine 8000"
+                    class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500"
+                  />
+                  <div v-if="icsSuggests.length > 0" class="absolute z-20 left-0 right-0 mt-1 bg-white border border-slate-200 rounded-lg shadow-lg max-h-56 overflow-y-auto">
+                    <div
+                      v-for="name in icsSuggests"
+                      :key="name"
+                      @click="selectICSLiteProduct(name)"
+                      class="px-3 py-2 text-xs hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                    >
+                      {{ name }}
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600 mb-1">产品版本</label>
+                  <select v-model="icsQuery.productVer" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
+                    <option value="">全部版本</option>
+                    <option v-for="v in icsVersions" :key="v" :value="v">{{ v }}</option>
+                  </select>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <label class="block text-xs font-medium text-slate-600 mb-1">业务域</label>
+                    <select v-model="icsQuery.domainType" class="w-full px-2 py-2 text-xs border border-slate-300 rounded-lg bg-white">
+                      <option value="all">全部</option>
+                      <option value="supporte">企业网</option>
+                      <option value="support">运营商</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-600 mb-1">语言</label>
+                    <select v-model="icsQuery.lang" class="w-full px-2 py-2 text-xs border border-slate-300 rounded-lg bg-white">
+                      <option value="all">全部</option>
+                      <option value="zh">中文</option>
+                      <option value="en">英文</option>
+                    </select>
+                  </div>
+                </div>
+                <button
+                  @click="searchICSLiteDocs(true)"
+                  :disabled="icsLoading"
+                  class="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg text-sm font-semibold cursor-pointer"
+                >
+                  <i class="fa-solid fa-magnifying-glass mr-1"></i>{{ icsLoading ? '查询中...' : '查询并入库' }}
+                </button>
+              </div>
+
+              <div v-if="icsDocs.length > 0" class="overflow-x-auto border border-slate-200 rounded-lg">
+                <table class="min-w-full text-xs text-left">
+                  <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th class="px-3 py-2">格式</th>
+                      <th class="px-3 py-2">文档名称</th>
+                      <th class="px-3 py-2">产品版本</th>
+                      <th class="px-3 py-2">修订号</th>
+                      <th class="px-3 py-2">发布日期</th>
+                      <th class="px-3 py-2">语言</th>
+                      <th class="px-3 py-2">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100">
+                    <tr v-for="doc in icsDocs" :key="doc.nid" class="hover:bg-slate-50">
+                      <td class="px-3 py-2"><span :class="getDocTypeBadgeClass(doc.docType)" class="px-1.5 py-0.5 rounded font-bold">{{ doc.docType }}</span></td>
+                      <td class="px-3 py-2 font-medium text-slate-800 max-w-md truncate" :title="doc.name">{{ doc.name }}</td>
+                      <td class="px-3 py-2 font-mono">{{ doc.versionName || '-' }}</td>
+                      <td class="px-3 py-2 font-mono">{{ doc.libVersion || '-' }}</td>
+                      <td class="px-3 py-2 font-mono text-slate-500">{{ doc.publishDate || '-' }}</td>
+                      <td class="px-3 py-2">{{ doc.lang || '-' }}</td>
+                      <td class="px-3 py-2">
+                        <button @click="startDownloadSingle(doc)" class="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-[11px] cursor-pointer">
+                          <i class="fa-solid fa-download mr-1"></i>下载
+                        </button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="text-xs text-slate-400 bg-slate-50 p-6 rounded-lg text-center">
+                输入产品名称并点击【查询并入库】直接拉取官方 HDX/HWICS 文档包与直链。
               </div>
             </div>
           </div>
@@ -2200,6 +2363,7 @@
           const tabTitle = computed(() => {
             const map = {
               docs: "文档下载中心",
+              icslite: "ICSLite 官方直查",
               downloads: "下载任务管理",
               scanner: "本地文档库与扫描",
               crawler: "爬虫中心",
@@ -2207,6 +2371,111 @@
             };
             return map[activeTab.value] || "文档中心";
           });
+
+          // ---------------- Phase 1: ICSLite 直查与本地文档库 ----------------
+          const localLibraries = ref([]);
+          const icsQuery = ref({ productName: "", productVer: "", lang: "zh", domainType: "all" });
+          const icsSuggests = ref([]);
+          const icsVersions = ref([]);
+          const icsDocs = ref([]);
+          const icsLoading = ref(false);
+          let icsSuggestTimer = null;
+
+          const loadLocalLibraries = async () => {
+            try {
+              const res = await fetch("/api/local-libraries").then((r) => r.json());
+              if (res.code === 0 && Array.isArray(res.data)) {
+                localLibraries.value = res.data;
+              }
+            } catch (e) {
+              console.error(e);
+            }
+          };
+
+          const debounceICSLiteSuggest = () => {
+            clearTimeout(icsSuggestTimer);
+            const q = (icsQuery.value.productName || "").trim();
+            if (q.length < 2) {
+              icsSuggests.value = [];
+              return;
+            }
+            icsSuggestTimer = setTimeout(async () => {
+              try {
+                const res = await fetch(`/api/icslite/prodnames?q=${encodeURIComponent(q)}&limit=15`).then((r) => r.json());
+                if (res.code === 0 && Array.isArray(res.data)) {
+                  icsSuggests.value = res.data;
+                }
+              } catch (e) {
+                console.error(e);
+              }
+            }, 300);
+          };
+
+          const selectICSLiteProduct = async (name) => {
+            icsQuery.value.productName = name;
+            icsQuery.value.productVer = "";
+            icsSuggests.value = [];
+            try {
+              const res = await fetch(`/api/icslite/prodvers?productName=${encodeURIComponent(name)}`).then((r) => r.json());
+              if (res.code === 0 && Array.isArray(res.data)) {
+                icsVersions.value = res.data;
+              }
+            } catch (e) {
+              console.error(e);
+            }
+          };
+
+          const searchICSLiteDocs = async (save = true) => {
+            const name = (icsQuery.value.productName || "").trim();
+            if (!name) {
+              showToast("请输入产品名称", "error");
+              return;
+            }
+            icsSuggests.value = [];
+            icsLoading.value = true;
+            try {
+              const params = new URLSearchParams({
+                productName: name,
+                productVer: icsQuery.value.productVer || "",
+                lang: icsQuery.value.lang || "all",
+                domainType: icsQuery.value.domainType || "all",
+                save: save ? "1" : "0",
+              });
+              const res = await fetch(`/api/icslite/docs?${params}`).then((r) => r.json());
+              if (res.code === 0 && res.data) {
+                icsDocs.value = res.data.docs || [];
+                showToast(
+                  save
+                    ? `查询完成，共获取 ${res.data.count || 0} 个文档包并已入库`
+                    : `查询完成，共获取 ${res.data.count || 0} 个文档包`,
+                );
+                fetchStats();
+                loadDocuments();
+              } else {
+                showToast(res.message || "查询失败", "error");
+              }
+            } catch (e) {
+              showToast("ICSLite 接口请求失败: " + e.message, "error");
+            } finally {
+              icsLoading.value = false;
+            }
+          };
+
+          const openRedirectLink = (urlStr) => {
+            if (!urlStr) return;
+            try {
+              const u = new URL(urlStr);
+              if (u.protocol !== "http:" && u.protocol !== "https:") return;
+              const host = u.hostname.toLowerCase();
+              const isHuawei = host === "huawei.com" || host.endsWith(".huawei.com");
+              if (!isHuawei && !confirm(`该链接指向非华为域名（${host}），确认打开？`)) {
+                return;
+              }
+              window.open(urlStr, "_blank", "noopener,noreferrer");
+            } catch (e) {
+              showToast("无效的跳转链接", "error");
+            }
+          };
 
           const activeDownloadCount = computed(() => {
             return downloadTasks.value.filter(
@@ -2614,6 +2883,7 @@
                 );
                 fetchStats();
                 loadDocuments();
+                loadLocalLibraries();
               } else {
                 showToast(res.message, "error");
               }
@@ -2889,12 +3159,23 @@
                       downloadTasks.value[idx].downloadedBytes =
                         event.downloadedBytes;
                       downloadTasks.value[idx].totalBytes = event.totalBytes;
+                      if (event.errorCode !== undefined) downloadTasks.value[idx].errorCode = event.errorCode;
+                      if (event.redirectUrl !== undefined) downloadTasks.value[idx].redirectUrl = event.redirectUrl;
+                      if (event.sha256 !== undefined) downloadTasks.value[idx].sha256 = event.sha256;
+                      if (event.verifyStatus !== undefined) downloadTasks.value[idx].verifyStatus = event.verifyStatus;
                     }
                   } else {
                     loadTasks();
                   }
 
                   if (event.status === 2) {
+                    if (event.verifyStatus !== undefined) {
+                      const idx2 = downloadTasks.value.findIndex((t) => t.id === event.taskId);
+                      if (idx2 !== -1) {
+                        downloadTasks.value[idx2].verifyStatus = event.verifyStatus;
+                        downloadTasks.value[idx2].sha256 = event.sha256 || "";
+                      }
+                    }
                     const doc = docList.value.find(
                       (d) => d.nid === event.docNid,
                     );
@@ -3138,6 +3419,7 @@
             await fetchCategories();
             await checkCategorySyncStatus();
             await loadDocuments();
+            await loadLocalLibraries();
             await loadTasks();
             await checkCrawlStatus();
             setInterval(checkCrawlStatus, 4000);
@@ -3244,6 +3526,17 @@
             getTaskStatusBadgeClass,
             getTaskStatusStr,
             formatBytes,
+            localLibraries,
+            loadLocalLibraries,
+            icsQuery,
+            icsSuggests,
+            icsVersions,
+            icsDocs,
+            icsLoading,
+            debounceICSLiteSuggest,
+            selectICSLiteProduct,
+            searchICSLiteDocs,
+            openRedirectLink,
           };
         },
       }).mount("#app");

@@ -10,9 +10,16 @@ import (
 
 // WSClient WebSocket 单客户端封装
 type WSClient struct {
-	hub  *WSHub
-	conn *websocket.Conn
-	send chan []byte
+	hub       *WSHub
+	conn      *websocket.Conn
+	send      chan []byte
+	closeOnce sync.Once
+}
+
+func (c *WSClient) closeSend() {
+	c.closeOnce.Do(func() {
+		close(c.send)
+	})
 }
 
 // WSHub WebSocket 异步广播管理中心
@@ -34,17 +41,27 @@ func NewWSHub() *WSHub {
 
 func (h *WSHub) run() {
 	for msg := range h.broadcast {
+		var slowClients []*WSClient
 		h.mu.RLock()
 		for client := range h.clients {
 			select {
 			case client.send <- msg:
 			default:
-				// 客户端接收通道阻塞堆积，主动关闭剔除以防阻塞全局广播
-				close(client.send)
-				delete(h.clients, client)
+				slowClients = append(slowClients, client)
 			}
 		}
 		h.mu.RUnlock()
+
+		if len(slowClients) > 0 {
+			h.mu.Lock()
+			for _, client := range slowClients {
+				if _, ok := h.clients[client]; ok {
+					delete(h.clients, client)
+					client.closeSend()
+				}
+			}
+			h.mu.Unlock()
+		}
 	}
 }
 
@@ -67,7 +84,8 @@ func (c *WSClient) WritePump() {
 		c.hub.mu.Lock()
 		delete(c.hub.clients, c)
 		c.hub.mu.Unlock()
-		c.conn.Close()
+		c.closeSend()
+		_ = c.conn.Close()
 	}()
 
 	for msg := range c.send {
@@ -84,7 +102,8 @@ func (c *WSClient) ReadPump() {
 		c.hub.mu.Lock()
 		delete(c.hub.clients, c)
 		c.hub.mu.Unlock()
-		c.conn.Close()
+		c.closeSend()
+		_ = c.conn.Close()
 	}()
 
 	c.conn.SetReadLimit(4096)

@@ -10,20 +10,11 @@ import (
 	"gorm.io/gorm/clause"
 
 	"hwdocsdown/internal/logger"
-)
-
-var (
-	reRepoDocTypeClean = regexp.MustCompile(`(?i)\s*[\(（](?:hdx|chm|pdf|zip|多媒体)[\)）]`)
-	reRepoCleanMedia   = regexp.MustCompile(`(?i)\s*[\(（]多媒体[\)）]`)
-	reRepoVersionTag   = regexp.MustCompile(`(?i)\s*V\d{3}R\d{3}(?:[,\s]*[CB]\d+)*(?:SP[HC]\d+)?`)
+	"hwdocsdown/internal/version"
 )
 
 func calcBaseGroupKey(name, docType string) string {
-	clean := reRepoDocTypeClean.ReplaceAllString(name, "")
-	clean = reRepoCleanMedia.ReplaceAllString(clean, "")
-	clean = reRepoVersionTag.ReplaceAllString(clean, "")
-	clean = strings.Join(strings.Fields(clean), " ")
-	return strings.TrimSpace(clean) + "::" + docType
+	return version.StripVersionAndFormat(name, docType)
 }
 
 type Repository struct {
@@ -84,8 +75,10 @@ func (r *Repository) UpsertDocuments(docs []Document) error {
 		DoUpdates: clause.AssignmentColumns([]string{
 			"product_name", "product_line_name", "category_name", "version_id", "version_name",
 			"sub_model_id", "sub_model_name", "name", "doc_type", "doc_category", "doc_category_group",
-			"file_name", "file_size_bytes", "file_size_str", "download_url", "part_no", "publish_date",
-			"publish_time", "last_update_time", "is_new_version", "crawl_time", "updated_at",
+			"file_name", "file_size_bytes", "file_size_str", "download_url", "part_no",
+			"lib_id", "lib_version", "project_id", "place_path", "browse_url", "domain_type", "lang",
+			"auto_update_to_me", "auto_update_from_me", "source_channel", "is_offline", "online_sha256",
+			"publish_date", "publish_time", "last_update_time", "is_new_version", "crawl_time", "updated_at",
 		}),
 	}).CreateInBatches(&docs, 200).Error
 }
@@ -328,7 +321,7 @@ func (r *Repository) QueryDocuments(q DocFilterQuery) (*DocFilterResult, error) 
 		q.Page = 1
 	}
 	if q.PageSize <= 0 {
-		q.Page = 20
+		q.PageSize = 20
 	}
 	offset := (q.Page - 1) * q.PageSize
 
@@ -657,6 +650,66 @@ func (r *Repository) GetAllDownloadTasks() ([]DownloadTask, error) {
 	}
 
 	return tasks, nil
+}
+
+// UpdateDownloadTaskDiagnostics 更新下载任务错误码、跳转指引、SHA256 与校验状态
+func (r *Repository) UpdateDownloadTaskDiagnostics(id, errCode, redirectURL, sha256Hex, verifyStatus string) error {
+	return r.db.Model(&DownloadTask{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"error_code":    errCode,
+		"redirect_url":  redirectURL,
+		"sha256":        sha256Hex,
+		"verify_status": verifyStatus,
+		"updated_at":    time.Now(),
+	}).Error
+}
+
+// SyncLocalLibraries 全量同步本地解析出的文档库记录（保留已有升级与下线检测状态）
+func (r *Repository) SyncLocalLibraries(libs []LocalLibrary) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if len(libs) == 0 {
+			return tx.Where("1 = 1").Delete(&LocalLibrary{}).Error
+		}
+		ids := make([]string, 0, len(libs))
+		for _, lib := range libs {
+			ids = append(ids, lib.ID)
+		}
+		if err := tx.Where("id NOT IN ?", ids).Delete(&LocalLibrary{}).Error; err != nil {
+			return err
+		}
+		return tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"file_path", "file_name", "file_size", "mod_time", "format",
+				"lib_id", "lib_name", "lib_version", "lib_type", "project_id",
+				"product_name", "product_version", "issue_date", "lang",
+				"customer_name", "home_page", "auto_update_to_me", "auto_update_from_me",
+				"matched_nid", "updated_at",
+			}),
+		}).CreateInBatches(&libs, 100).Error
+	})
+}
+
+// GetAllLocalLibraries 获取所有本地已解析文档库
+func (r *Repository) GetAllLocalLibraries() ([]LocalLibrary, error) {
+	var libs []LocalLibrary
+	err := r.db.Order("product_name ASC, product_version DESC, lib_name ASC").Find(&libs).Error
+	return libs, err
+}
+
+// GetLocalLibraryByID 按 ID 获取本地文档库
+func (r *Repository) GetLocalLibraryByID(id string) (*LocalLibrary, error) {
+	var lib LocalLibrary
+	if err := r.db.Where("id = ?", id).First(&lib).Error; err != nil {
+		return nil, err
+	}
+	return &lib, nil
+}
+
+// UpsertLocalLibrary 新增或更新单个本地文档库记录
+func (r *Repository) UpsertLocalLibrary(lib *LocalLibrary) error {
+	return r.db.Clauses(clause.OnConflict{
+		UpdateAll: true,
+	}).Create(lib).Error
 }
 
 // DeleteDownloadTask 删除下载任务

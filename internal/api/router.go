@@ -68,6 +68,15 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 		apiGroup.POST("/category-sync/start", h.StartCategorySync)
 
 		apiGroup.GET("/statistics", h.GetStatistics)
+		apiGroup.GET("/local-libraries", h.GetLocalLibraries)
+
+		// ICSLite 官方文档接口直查
+		apiGroup.GET("/icslite/prodnames", h.GetICSLiteProdNames)
+		apiGroup.GET("/icslite/prodvers", h.GetICSLiteProdVersions)
+		apiGroup.GET("/icslite/docs", h.GetICSLiteDocs)
+		apiGroup.POST("/icslite/office-docs", h.SearchICSLiteOfficeDocs)
+		apiGroup.POST("/icslite/check-offline", h.CheckICSLiteDocsOffline)
+
 		apiGroup.GET("/settings", h.GetSettings)
 		apiGroup.POST("/settings", h.UpdateSettings)
 		apiGroup.POST("/system/open-folder", h.OpenFolder)

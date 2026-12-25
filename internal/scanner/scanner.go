@@ -21,9 +21,11 @@ func NewLocalScanner(repo *store.Repository) *LocalScanner {
 }
 
 type ScanResult struct {
-	TotalScannedFiles int   `json:"totalScannedFiles"`
-	MatchedDocsCount  int   `json:"matchedDocsCount"`
-	UpdatedDocs       []Doc `json:"updatedDocs"`
+	TotalScannedFiles    int                  `json:"totalScannedFiles"`
+	MatchedDocsCount     int                  `json:"matchedDocsCount"`
+	ParsedLibrariesCount int                  `json:"parsedLibrariesCount"`
+	UpdatedDocs          []Doc                `json:"updatedDocs"`
+	Libraries            []store.LocalLibrary `json:"libraries"`
 }
 
 type Doc struct {
@@ -57,10 +59,12 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 	allDocs := allDocsResult.Items
 	logger.Debug("加载数据库全量文档用于文件名与特征比对", zap.Int("dbDocsCount", len(allDocs)))
 
-	// 构建 Hash 索引：NID 索引、规范化文档名索引、规范化文件名索引
+	// 构建 Hash 索引：NID 索引、规范化文档名索引、规范化文件名索引、LibID+Version+Lang 索引、产品名+版本+文档名索引
 	nidDocMap := make(map[string]*store.Document, len(allDocs))
 	exactNameMap := make(map[string]*store.Document, len(allDocs))
 	exactFileNameMap := make(map[string]*store.Document, len(allDocs))
+	libKeyDocMap := make(map[string]*store.Document, len(allDocs))
+	prodVerDocMap := make(map[string]*store.Document, len(allDocs))
 
 	for i := range allDocs {
 		d := &allDocs[i]
@@ -75,24 +79,35 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		if normFileName != "" {
 			exactFileNameMap[normFileName] = d
 		}
+		if d.LibID != "" {
+			key := strings.ToUpper(d.LibID + "|" + d.LibVersion + "|" + d.Lang)
+			libKeyDocMap[key] = d
+		}
+		if d.ProductName != "" && d.VersionName != "" && d.Name != "" {
+			key := normalizeName(d.ProductName) + "|" + normalizeName(d.VersionName) + "|" + normalizeName(d.Name)
+			prodVerDocMap[key] = d
+		}
 	}
 
 	totalFiles := 0
 	matchedMap := make(map[string]string) // nid -> localPath
 	var updatedDocs []Doc
+	var parsedLibs []store.LocalLibrary
 
 	// 2. 遍历本地目录
 	err = filepath.Walk(dirPath, func(path string, info fs.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
 		}
-		// 忽略临时文件
-		if strings.HasSuffix(info.Name(), ".tmp") {
+		// 忽略临时文件与分片续传指针文件
+		lowerName := strings.ToLower(info.Name())
+		if strings.HasSuffix(lowerName, ".tmp") || strings.HasSuffix(lowerName, ".info") || strings.HasSuffix(lowerName, ".info.tmp") {
 			return nil
 		}
 
 		totalFiles++
 		fileName := info.Name()
+		extLower := strings.ToLower(filepath.Ext(fileName))
 		upperFileName := strings.ToUpper(fileName)
 		baseWithoutExt := normalizeName(strings.TrimSuffix(fileName, filepath.Ext(fileName)))
 		normFileName := normalizeName(fileName)
@@ -120,16 +135,51 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 			}
 		}
 
-		if targetDoc != nil {
-			// 防御性校验：检查文件是否为登录重定向生成的伪 HTML 页面或 0 字节损坏文件
+		// 防御性校验：检查文件是否为登录重定向生成的伪 HTML 页面或 0 字节损坏文件
+		var pkgMeta *LocalPackageMeta
+		if extLower == ".hdx" || extLower == ".hwics" {
 			if isBad, reason := IsCorruptedOrAuthHtmlFile(path); isBad {
 				logger.Warn("扫描检测到登录重定向伪网页文件或损坏文件，已自动删除",
 					zap.String("path", path),
 					zap.String("reason", reason),
-					zap.String("docName", targetDoc.Name),
 				)
 				_ = os.Remove(path)
 				return nil
+			}
+			if meta, mErr := ParseLocalPackageMeta(path); mErr == nil {
+				pkgMeta = meta
+				// 规则 3: 若文件名未能匹配，使用 profile.xml 精确匹配数据库记录
+				if targetDoc == nil {
+					if meta.LibID != "" {
+						key := strings.ToUpper(meta.LibID + "|" + meta.LibVersion + "|" + meta.Lang)
+						if d, ok := libKeyDocMap[key]; ok {
+							targetDoc = d
+						}
+					}
+					if targetDoc == nil && meta.ProductName != "" && meta.ProductVersion != "" && meta.LibName != "" {
+						key := normalizeName(meta.ProductName) + "|" + normalizeName(meta.ProductVersion) + "|" + normalizeName(meta.LibName)
+						if d, ok := prodVerDocMap[key]; ok {
+							targetDoc = d
+						}
+					}
+				}
+			} else {
+				logger.Debug("解析本地文档包 profile.xml 失败（可能非标准包）", zap.String("path", path), zap.Error(mErr))
+			}
+		}
+
+		if targetDoc != nil {
+			if pkgMeta == nil {
+				// 非 hdx/hwics 文件再执行伪 HTML 校验
+				if isBad, reason := IsCorruptedOrAuthHtmlFile(path); isBad {
+					logger.Warn("扫描检测到登录重定向伪网页文件或损坏文件，已自动删除",
+						zap.String("path", path),
+						zap.String("reason", reason),
+						zap.String("docName", targetDoc.Name),
+					)
+					_ = os.Remove(path)
+					return nil
+				}
 			}
 
 			if _, already := matchedMap[targetDoc.NID]; !already {
@@ -149,6 +199,14 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 			}
 		}
 
+		if pkgMeta != nil {
+			matchedNID := ""
+			if targetDoc != nil {
+				matchedNID = targetDoc.NID
+			}
+			parsedLibs = append(parsedLibs, pkgMeta.ToStoreLibrary(path, info, matchedNID))
+		}
+
 		return nil
 	})
 
@@ -164,16 +222,24 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		logger.Info("同步本地文档下载状态成功", zap.Int("matchedDocs", len(matchedMap)))
 	}
 
+	// 4. 同步解析出的本地 .hdx/.hwics 文档库档案
+	if err := s.repo.SyncLocalLibraries(parsedLibs); err != nil {
+		logger.Error("同步本地文档库档案失败", zap.Error(err))
+	}
+
 	logger.Info("本地下载目录扫描完成",
 		zap.String("dirPath", dirPath),
 		zap.Int("totalFiles", totalFiles),
 		zap.Int("matchedDocs", len(matchedMap)),
+		zap.Int("parsedLibs", len(parsedLibs)),
 	)
 
 	return &ScanResult{
-		TotalScannedFiles: totalFiles,
-		MatchedDocsCount:  len(matchedMap),
-		UpdatedDocs:       updatedDocs,
+		TotalScannedFiles:    totalFiles,
+		MatchedDocsCount:     len(matchedMap),
+		ParsedLibrariesCount: len(parsedLibs),
+		UpdatedDocs:          updatedDocs,
+		Libraries:            parsedLibs,
 	}, nil
 }
 

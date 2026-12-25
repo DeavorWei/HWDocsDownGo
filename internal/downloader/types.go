@@ -45,4 +45,8 @@ type ProgressEvent struct {
 	Status          TaskStatus `json:"status"`
 	StatusStr       string     `json:"statusStr"`
 	ErrorMsg        string     `json:"errorMsg"`
+	ErrorCode       string     `json:"errorCode,omitempty"`
+	RedirectURL     string     `json:"redirectUrl,omitempty"`
+	SHA256          string     `json:"sha256,omitempty"`
+	VerifyStatus    string     `json:"verifyStatus,omitempty"`
 }

@@ -14,13 +14,11 @@ import (
 
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
+	"hwdocsdown/internal/version"
 )
 
 var (
 	reDocTypeParen = regexp.MustCompile(`(?i)[\(（](hdx|chm|pdf|zip|多媒体)[\)）]`)
-	reDocTypeClean = regexp.MustCompile(`(?i)\s*[\(（](?:hdx|chm|pdf|zip|多媒体)[\)）]`)
-	reCleanMedia   = regexp.MustCompile(`(?i)\s*[\(（]多媒体[\)）]`)
-	reVersionTag   = regexp.MustCompile(`(?i)\s*V\d{3}R\d{3}(?:[,\s]*[CB]\d+)*(?:SP[HC]\d+)?`)
 )
 
 type DocCrawler struct {
@@ -266,19 +264,10 @@ func ParseDocItemFromJSON(item map[string]interface{}, productID, productName, p
 
 // BaseDocGroupKey 计算文档同属系列/手册的基准 Key，用于识别跨版本的同一份文档
 func BaseDocGroupKey(name, docType string) string {
-	// 去除格式标记 (如 (hdx), (chm), (pdf), (多媒体), （多媒体）)
-	clean := reDocTypeClean.ReplaceAllString(name, "")
-	clean = reCleanMedia.ReplaceAllString(clean, "")
-
-	// 去除 V/R/C/B 版本号部分 (如 V300R025C00, V300R024C10, C11, V200R005SPH019 等)
-	clean = reVersionTag.ReplaceAllString(clean, "")
-
-	// 去除多余空格
-	clean = strings.Join(strings.Fields(clean), " ")
-	return strings.TrimSpace(clean) + "::" + docType
+	return version.StripVersionAndFormat(name, docType)
 }
 
-// MarkNewVersions 对文档集合进行版本系列分组，并根据发布日期与版本号标记最新版本
+// MarkNewVersions 对文档集合进行版本系列分组，并借助官方版本引擎比较产品版本、修订号与发布时间标记最新
 func MarkNewVersions(docs []store.Document) {
 	if len(docs) == 0 {
 		return
@@ -291,35 +280,42 @@ func MarkNewVersions(docs []store.Document) {
 		groups[key] = append(groups[key], &docs[i])
 	}
 
-	// 2. 针对每组，对比发布时间并打标
+	toVerInfo := func(d *store.Document) version.DocVersionInfo {
+		prodVer := d.VersionName
+		if prodVer == "" {
+			prodVer = version.ExtractProductVersion(d.Name)
+		}
+		return version.DocVersionInfo{
+			LibName:        d.Name,
+			LibID:          d.LibID,
+			ProductVersion: prodVer,
+			LibVersion:     d.LibVersion,
+			IssueDate:      d.PublishDate,
+			PublishTime:    d.PublishTime,
+		}
+	}
+
+	// 2. 针对每组，使用三级复合比较 (ProductVersion -> LibVersion -> IssueDate/PublishTime) 标记最新版本
 	for _, groupDocs := range groups {
 		if len(groupDocs) == 1 {
 			groupDocs[0].IsNewVersion = true
 			continue
 		}
 
-		var latestDate string
-		var latestTime string
-		for _, d := range groupDocs {
-			pDate := d.PublishDate
-			pTime := d.PublishTime
-			if pDate > latestDate {
-				latestDate = pDate
-				latestTime = pTime
-			} else if pDate == latestDate && pTime > latestTime {
-				latestTime = pTime
+		bestInfo := toVerInfo(groupDocs[0])
+		for _, d := range groupDocs[1:] {
+			cur := toVerInfo(d)
+			if version.CompareDocVersion(cur, bestInfo) > 0 {
+				bestInfo = cur
 			}
 		}
 
 		for _, d := range groupDocs {
-			// 【关键修复】：必须同时满足日期与时间一致，避免同一天发布的多个补丁全部打标为最新
-			if latestDate != "" && d.PublishDate == latestDate {
-				if latestTime == "" || d.PublishTime == latestTime {
-					d.IsNewVersion = true
-					continue
-				}
+			if version.CompareDocVersion(toVerInfo(d), bestInfo) == 0 {
+				d.IsNewVersion = true
+			} else {
+				d.IsNewVersion = false
 			}
-			d.IsNewVersion = false
 		}
 	}
 }

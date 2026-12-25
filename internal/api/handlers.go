@@ -26,6 +26,7 @@ type ServerHandler struct {
 	repo          *store.Repository
 	catCrawler    *crawler.CategoryCrawler
 	docCrawler    *crawler.DocCrawler
+	icsLiteClient *crawler.ICSLiteClient
 	crawlerEngine *crawler.CrawlerEngine
 	downManager   *downloader.DownloadManager
 	localScanner  *scanner.LocalScanner
@@ -121,6 +122,11 @@ func NewServerHandler(
 	})
 
 	return h
+}
+
+// SetICSLiteClient 注入 ICSLiteWeb 客户端
+func (h *ServerHandler) SetICSLiteClient(c *crawler.ICSLiteClient) {
+	h.icsLiteClient = c
 }
 
 func success(c *gin.Context, data interface{}) {

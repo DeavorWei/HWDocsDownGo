@@ -80,6 +80,7 @@ func main() {
 	httpClient := crawler.NewHttpClient()
 	catCrawler := crawler.NewCategoryCrawler(httpClient, repo)
 	docCrawler := crawler.NewDocCrawler(httpClient, repo)
+	icsLiteClient := crawler.NewICSLiteClient(httpClient, repo)
 	crawlerEngine := crawler.NewCrawlerEngine(catCrawler, docCrawler, repo)
 	downManager := downloader.NewDownloadManager(repo, docCrawler)
 	localScanner := scanner.NewLocalScanner(repo)
@@ -89,6 +90,7 @@ func main() {
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
 	handler := api.NewServerHandler(repo, catCrawler, docCrawler, crawlerEngine, downManager, localScanner, quit)
+	handler.SetICSLiteClient(icsLiteClient)
 	staticFS := web.GetStaticFS()
 	router := api.SetupRouter(handler, staticFS)
 

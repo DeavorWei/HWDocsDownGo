@@ -49,6 +49,7 @@ func InitDB(dbPath string) (*gorm.DB, error) {
 		&Version{},
 		&Document{},
 		&DownloadTask{},
+		&LocalLibrary{},
 		&Setting{},
 	)
 	if err != nil {

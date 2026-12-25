@@ -19,10 +19,25 @@ import (
 )
 
 type HttpClient struct {
-	client     *http.Client
-	isFirstReq bool
-	reqMu      sync.Mutex
-	limiter    *AdaptiveRateLimiter
+	client       *http.Client
+	isFirstReq   bool
+	reqMu        sync.Mutex
+	limiter      *AdaptiveRateLimiter
+	authProvider AuthProvider
+	authMu       sync.RWMutex
+}
+
+// SetAuthProvider 绑定动态 SSO 认证提供者（用于免 F12 OAuth2 凭据自动注入）
+func (c *HttpClient) SetAuthProvider(p AuthProvider) {
+	c.authMu.Lock()
+	c.authProvider = p
+	c.authMu.Unlock()
+}
+
+func (c *HttpClient) getAuthProvider() AuthProvider {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
+	return c.authProvider
 }
 
 func NewHttpClient() *HttpClient {
@@ -70,6 +85,11 @@ func IsWsfCheckError(err error) bool {
 
 // DoRequest 发起带有完整现代 Chrome 浏览器特性的 HTTP 请求 (支持 Context 取消、自适应降级与随机退避自愈)
 func (c *HttpClient) DoRequest(ctx context.Context, method, urlStr string, body []byte, referer string) ([]byte, error) {
+	return c.DoRequestWithHeaders(ctx, method, urlStr, body, referer, nil)
+}
+
+// DoRequestWithHeaders 支持自定义附加请求头（如 ICSLite UA、Content-Type），自动注入 AuthProvider SSO Cookie 与 ssouuid
+func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr string, body []byte, referer string, extraHeaders map[string]string) ([]byte, error) {
 	cfg := config.GetConfig()
 	if cfg.RequestDelayMs > 0 {
 		if ctx != nil {
@@ -94,8 +114,15 @@ func (c *HttpClient) DoRequest(ctx context.Context, method, urlStr string, body 
 		}
 	}
 
-	// 组装 Header 与 Cookie
+	// 组装 Header 与 Cookie（合并静态 CustomCookie 与动态 OAuth2 SSO Cookie）
 	cookieStr := "supportelang=zh; lang=zh; support_last_vist=enterprise; browsehappy=browsehappy"
+	var ssoUUID string
+	if ap := c.getAuthProvider(); ap != nil {
+		if sc := strings.TrimSpace(ap.GetSSOCookie()); sc != "" {
+			cookieStr = cookieStr + "; " + sc
+		}
+		ssoUUID = strings.TrimSpace(ap.GetSSOUUID())
+	}
 	if strings.TrimSpace(cfg.CustomCookie) != "" {
 		cleanedCookie := strings.ReplaceAll(cfg.CustomCookie, "\r", "")
 		cleanedCookie = strings.ReplaceAll(cleanedCookie, "\n", " ")
@@ -110,7 +137,7 @@ func (c *HttpClient) DoRequest(ctx context.Context, method, urlStr string, body 
 		logger.Info("🌐 [首次网络请求] 发起 HTTP 请求",
 			zap.String("method", method),
 			zap.String("url", urlStr),
-			zap.String("cookies", cookieStr),
+			zap.Bool("hasCookie", strings.TrimSpace(cfg.CustomCookie) != "" || ssoUUID != ""),
 		)
 		c.isFirstReq = false
 	} else {
@@ -170,6 +197,14 @@ func (c *HttpClient) DoRequest(ctx context.Context, method, urlStr string, body 
 			req.Header.Set("Referer", "https://support.huawei.com/enterprise/zh/index.html")
 		}
 		req.Header.Set("Cookie", cookieStr)
+		if ssoUUID != "" && strings.Contains(urlStr, "/icsliteweb/") {
+			req.Header.Set("ssouuid", ssoUUID)
+		}
+		for k, v := range extraHeaders {
+			if strings.TrimSpace(v) != "" {
+				req.Header.Set(k, v)
+			}
+		}
 
 		startTime := time.Now()
 		resp, err := c.client.Do(req)

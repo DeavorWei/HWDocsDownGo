@@ -81,7 +81,19 @@ type Document struct {
 	FileSizeStr     string    `gorm:"column:file_size_str" json:"fileSizeStr"`
 	DownloadURL     string    `gorm:"column:download_url" json:"downloadUrl"`
 	PartNo          string    `gorm:"column:part_no" json:"partNo"`
-	PublishDate     string    `gorm:"column:publish_date;index" json:"publishDate"`
+	LibID            string    `gorm:"column:lib_id;index" json:"libId"`
+	LibVersion       string    `gorm:"column:lib_version" json:"libVersion"`
+	ProjectID        string    `gorm:"column:project_id;index" json:"projectId"`
+	PlacePath        string    `gorm:"column:place_path" json:"placePath"`
+	BrowseURL        string    `gorm:"column:browse_url" json:"browseUrl"`
+	DomainType       string    `gorm:"column:domain_type;index" json:"domainType"`
+	Lang             string    `gorm:"column:lang;index" json:"lang"`
+	AutoUpdateToMe   string    `gorm:"column:auto_update_to_me" json:"autoUpdateToMe"`
+	AutoUpdateFromMe string    `gorm:"column:auto_update_from_me" json:"autoUpdateFromMe"`
+	SourceChannel    string    `gorm:"column:source_channel;index" json:"sourceChannel"`
+	IsOffline        bool      `gorm:"column:is_offline;default:false;index" json:"isOffline"`
+	OnlineSHA256     string    `gorm:"column:online_sha256" json:"onlineSha256"`
+	PublishDate      string    `gorm:"column:publish_date;index" json:"publishDate"`
 	PublishTime     string    `gorm:"column:publish_time" json:"publishTime"`
 	LastUpdateTime  string    `gorm:"column:last_update_time" json:"lastUpdateTime"`
 	IsNewVersion          bool      `gorm:"column:is_new_version;index" json:"isNewVersion"`
@@ -107,9 +119,48 @@ type DownloadTask struct {
 	Status          int       `gorm:"column:status;index" json:"status"` // 0:排队中, 1:下载中, 2:已完成, 3:失败, 4:已暂停
 	Progress        float64   `gorm:"column:progress" json:"progress"`
 	SpeedKBps       float64   `gorm:"column:speed_kbps" json:"speedKbps"`
-	ErrorMsg        string    `gorm:"column:error_msg" json:"errorMsg"`
-	CreatedAt       time.Time `json:"createdAt"`
-	UpdatedAt       time.Time `json:"updatedAt"`
+	ErrorMsg        string     `gorm:"column:error_msg" json:"errorMsg"`
+	ErrorCode       string     `gorm:"column:error_code" json:"errorCode"`
+	RedirectURL     string     `gorm:"column:redirect_url" json:"redirectUrl"`
+	SHA256          string     `gorm:"column:sha256" json:"sha256"`
+	VerifyStatus    string     `gorm:"column:verify_status" json:"verifyStatus"` // "" | verifying | verified | failed
+	SourceType      string     `gorm:"column:source_type" json:"sourceType"`     // doc | sw | houp | sw_doc | normal | otherDoc
+	PlacePath       string     `gorm:"column:place_path" json:"placePath"`
+	UnzipPath       string     `gorm:"column:unzip_path" json:"unzipPath"`
+	DownloadDir     string     `gorm:"column:download_dir" json:"downloadDir"`
+	DeletedAtSoft   *time.Time `gorm:"column:deleted_at_soft;index" json:"deletedAtSoft,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
+}
+
+// LocalLibrary 本地扫描解析出的 .hdx / .hwics 文档库元数据档案
+type LocalLibrary struct {
+	ID                  string    `gorm:"primaryKey;column:id" json:"id"`
+	FilePath            string    `gorm:"column:file_path;uniqueIndex" json:"filePath"`
+	FileName            string    `gorm:"column:file_name" json:"fileName"`
+	FileSize            int64     `gorm:"column:file_size" json:"fileSize"`
+	ModTime             int64     `gorm:"column:mod_time" json:"modTime"`
+	Format              string    `gorm:"column:format;index" json:"format"` // HDX | HWICS
+	LibID               string    `gorm:"column:lib_id;index" json:"libId"`
+	LibName             string    `gorm:"column:lib_name;index" json:"libName"`
+	LibVersion          string    `gorm:"column:lib_version" json:"libVersion"`
+	LibType             string    `gorm:"column:lib_type" json:"libType"`
+	ProjectID           string    `gorm:"column:project_id;index" json:"projectId"`
+	ProductName         string    `gorm:"column:product_name;index" json:"productName"`
+	ProductVersion      string    `gorm:"column:product_version" json:"productVersion"`
+	IssueDate           string    `gorm:"column:issue_date" json:"issueDate"`
+	Lang                string    `gorm:"column:lang;index" json:"lang"`
+	CustomerName        string    `gorm:"column:customer_name" json:"customerName"`
+	HomePage            string    `gorm:"column:home_page" json:"homePage"`
+	AutoUpdateToMe      string    `gorm:"column:auto_update_to_me" json:"autoUpdateToMe"`
+	AutoUpdateFromMe    string    `gorm:"column:auto_update_from_me" json:"autoUpdateFromMe"`
+	MatchedNID          string    `gorm:"column:matched_nid;index" json:"matchedNid"`
+	HasUpgrade          bool      `gorm:"column:has_upgrade;default:false;index" json:"hasUpgrade"`
+	LatestOnlineVersion string    `gorm:"column:latest_online_version" json:"latestOnlineVersion"`
+	LatestDownloadURL   string    `gorm:"column:latest_download_url" json:"latestDownloadUrl"`
+	IsOffline           bool      `gorm:"column:is_offline;default:false;index" json:"isOffline"`
+	CreatedAt           time.Time `json:"createdAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
 }
 
 // Setting 系统配置表
