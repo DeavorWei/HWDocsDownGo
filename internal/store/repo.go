@@ -614,10 +614,10 @@ func (r *Repository) UpdateDownloadTaskProgress(id string, downloaded int64, tot
 	return r.db.Model(&DownloadTask{}).Where("id = ?", id).Updates(updates).Error
 }
 
-// GetAllDownloadTasks 获取所有下载任务 (下载中与排队中置顶，已完成排在最后，并自动回填对齐已完成任务的本地文件路径)
+// GetAllDownloadTasks 获取所有未移入回收站的下载任务 (下载中与排队中置顶，已完成排在最后，并自动回填对齐已完成任务的本地文件路径)
 func (r *Repository) GetAllDownloadTasks() ([]DownloadTask, error) {
 	var tasks []DownloadTask
-	err := r.db.Order(`
+	err := r.db.Where("deleted_at_soft IS NULL").Order(`
 		CASE status 
 			WHEN 1 THEN 1 
 			WHEN 0 THEN 2 
@@ -715,6 +715,62 @@ func (r *Repository) UpsertLocalLibrary(lib *LocalLibrary) error {
 // DeleteDownloadTask 删除下载任务
 func (r *Repository) DeleteDownloadTask(id string) error {
 	return r.db.Where("id = ?", id).Delete(&DownloadTask{}).Error
+}
+
+// GetTrashedDownloadTasks 获取回收站中的下载任务
+func (r *Repository) GetTrashedDownloadTasks() ([]DownloadTask, error) {
+	var tasks []DownloadTask
+	err := r.db.Where("deleted_at_soft IS NOT NULL").Order("deleted_at_soft DESC").Find(&tasks).Error
+	return tasks, err
+}
+
+// SoftDeleteDownloadTask 软删除下载任务（移入回收站）
+func (r *Repository) SoftDeleteDownloadTask(id string) error {
+	now := time.Now()
+	return r.db.Model(&DownloadTask{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"deleted_at_soft": &now,
+		"updated_at":      now,
+	}).Error
+}
+
+// RestoreDownloadTask 从回收站还原下载任务
+func (r *Repository) RestoreDownloadTask(id string) error {
+	return r.db.Model(&DownloadTask{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"deleted_at_soft": nil,
+		"updated_at":      time.Now(),
+	}).Error
+}
+
+// PermanentDeleteDownloadTask 永久删除下载任务记录
+func (r *Repository) PermanentDeleteDownloadTask(id string) error {
+	return r.db.Where("id = ?", id).Delete(&DownloadTask{}).Error
+}
+
+// FindDuplicateDownloadTask 检索是否已有同名或同直链的未删除任务
+func (r *Repository) FindDuplicateDownloadTask(fileName, downloadURL string) (*DownloadTask, error) {
+	var task DownloadTask
+	q := r.db.Where("deleted_at_soft IS NULL")
+	if fileName != "" && downloadURL != "" {
+		q = q.Where("file_name = ? OR download_url = ?", fileName, downloadURL)
+	} else if downloadURL != "" {
+		q = q.Where("download_url = ?", downloadURL)
+	} else if fileName != "" {
+		q = q.Where("file_name = ?", fileName)
+	} else {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if err := q.First(&task).Error; err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+// UpdateDownloadTaskUnzipPath 更新下载任务解压目录
+func (r *Repository) UpdateDownloadTaskUnzipPath(id, unzipPath string) error {
+	return r.db.Model(&DownloadTask{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"unzip_path": unzipPath,
+		"updated_at": time.Now(),
+	}).Error
 }
 
 // GetSetting 获取配置

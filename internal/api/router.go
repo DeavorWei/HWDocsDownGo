@@ -54,10 +54,28 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 		apiGroup.GET("/documents/nids", h.GetFilteredDocNIDs)
 		apiGroup.POST("/download", h.AddDownloadTask)
 		apiGroup.GET("/tasks", h.GetAllTasks)
+		apiGroup.GET("/tasks/trash", h.GetTrashedTasks)
+		apiGroup.GET("/tasks/export", h.ExportTasksCSV)
 		apiGroup.POST("/tasks/:id/pause", h.PauseTask)
 		apiGroup.POST("/tasks/:id/resume", h.ResumeTask)
+		apiGroup.POST("/tasks/:id/restore", h.RestoreTask)
+		apiGroup.DELETE("/tasks/:id/permanent", h.PermanentDeleteTask)
 		apiGroup.DELETE("/tasks/:id", h.DeleteTask)
 		apiGroup.POST("/scan", h.TriggerLocalScan)
+
+		// Uniportal OAuth2 认证接口
+		apiGroup.GET("/auth/status", h.GetAuthStatus)
+		apiGroup.POST("/auth/login/start", h.StartAuthLogin)
+		apiGroup.POST("/auth/mtoken-callback", h.AuthMTokenCallback)
+		apiGroup.POST("/auth/logout", h.AuthLogout)
+
+		// 浏览器下载接管与云端离线队列接口
+		apiGroup.GET("/browser-dl/status", h.GetBrowserDLStatus)
+		apiGroup.POST("/browser-dl/register", h.RegisterBrowserDLProtocol)
+		apiGroup.POST("/browser-dl/unregister", h.UnregisterBrowserDLProtocol)
+		apiGroup.POST("/browser-dl/compat/toggle", h.ToggleBrowserDLCompat)
+		apiGroup.GET("/browser-dl/offline-queue/count", h.GetOfflineQueueCount)
+		apiGroup.POST("/browser-dl/offline-queue/pull", h.PullOfflineQueue)
 
 		// 爬虫接口
 		apiGroup.POST("/crawl/start", h.StartCrawl)
@@ -85,6 +103,8 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 
 	// WebSocket 端点
 	r.GET("/ws", h.HandleWebSocket)
+	// 主端口同步暴露 ICSLite 兼容浏览器接管 WS 端点（作为 51299 备用）
+	r.GET("/icslite/websocket/dl/message/processing", h.HandleBrowserDLWebSocket)
 
 	// 嵌入式静态资源与 SPA 页面
 	if staticFS != nil {

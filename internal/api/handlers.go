@@ -14,6 +14,8 @@ import (
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
 
+	"hwdocsdown/internal/auth"
+	"hwdocsdown/internal/browserdl"
 	"hwdocsdown/internal/config"
 	"hwdocsdown/internal/crawler"
 	"hwdocsdown/internal/downloader"
@@ -23,16 +25,20 @@ import (
 )
 
 type ServerHandler struct {
-	repo          *store.Repository
-	catCrawler    *crawler.CategoryCrawler
-	docCrawler    *crawler.DocCrawler
-	icsLiteClient *crawler.ICSLiteClient
-	crawlerEngine *crawler.CrawlerEngine
-	downManager   *downloader.DownloadManager
-	localScanner  *scanner.LocalScanner
-	wsUpgrader    websocket.Upgrader
-	hub           *WSHub
-	quitChan      chan os.Signal
+	repo           *store.Repository
+	catCrawler     *crawler.CategoryCrawler
+	docCrawler     *crawler.DocCrawler
+	icsLiteClient  *crawler.ICSLiteClient
+	uniportalAuth  *auth.UniportalAuth
+	browserHandler *browserdl.Handler
+	compatServer   *browserdl.CompatServer
+	offlineQueue   *browserdl.OfflineQueueClient
+	crawlerEngine  *crawler.CrawlerEngine
+	downManager    *downloader.DownloadManager
+	localScanner   *scanner.LocalScanner
+	wsUpgrader     websocket.Upgrader
+	hub            *WSHub
+	quitChan       chan os.Signal
 }
 
 func NewServerHandler(
@@ -307,11 +313,14 @@ func (h *ServerHandler) ResumeTask(c *gin.Context) {
 	success(c, true)
 }
 
-// DeleteTask 删除任务
+// DeleteTask 软删除任务（移入回收站）
 func (h *ServerHandler) DeleteTask(c *gin.Context) {
 	taskID := c.Param("id")
-	logger.Info("API 触发删除下载任务", zap.String("taskId", taskID))
-	h.downManager.CancelTask(taskID)
+	logger.Info("API 触发移入回收站下载任务", zap.String("taskId", taskID))
+	if err := h.downManager.SoftDeleteTask(taskID); err != nil {
+		fail(c, 500, err.Error())
+		return
+	}
 	success(c, true)
 }
 
@@ -477,6 +486,12 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 		CustomCookie       string `json:"customCookie"`
 		AutoSyncCategories bool   `json:"autoSyncCategories"`
 		LogLevel           string `json:"logLevel"`
+		RateLimitKBps      *int   `json:"rateLimitKbps"`
+		EnableCPUThrottle  *bool  `json:"enableCpuThrottle"`
+		AutoExtractZip     *bool  `json:"autoExtractZip"`
+		RemainOriginZip    *bool  `json:"remainOriginZip"`
+		CompatICSLitePort  *bool  `json:"compatIcsLitePort"`
+		CustomWSOrigins    *string `json:"customWsOrigins"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		logger.Warn("API 更新配置失败: 参数解析错误", zap.Error(err))
@@ -490,6 +505,47 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 		zap.String("logLevel", req.LogLevel),
 	)
 	config.UpdateConfig(h.repo, req.MaxConcurrent, req.RequestDelayMs, req.CustomCookie, req.AutoSyncCategories, req.LogLevel, req.FileThreads, req.CrawlerThreads)
+
+	cur := config.GetConfig()
+	rateLimit := cur.RateLimitKBps
+	if req.RateLimitKBps != nil {
+		rateLimit = *req.RateLimitKBps
+	}
+	cpuThrottle := cur.EnableCPUThrottle
+	if req.EnableCPUThrottle != nil {
+		cpuThrottle = *req.EnableCPUThrottle
+	}
+	autoExtract := cur.AutoExtractZip
+	if req.AutoExtractZip != nil {
+		autoExtract = *req.AutoExtractZip
+	}
+	remainOrigin := cur.RemainOriginZip
+	if req.RemainOriginZip != nil {
+		remainOrigin = *req.RemainOriginZip
+	}
+	compatPort := cur.CompatICSLitePort
+	if req.CompatICSLitePort != nil {
+		compatPort = *req.CompatICSLitePort
+	}
+	wsOrigins := cur.CustomWSOrigins
+	if req.CustomWSOrigins != nil {
+		wsOrigins = *req.CustomWSOrigins
+	}
+	config.UpdateExtendedSettings(h.repo, rateLimit, cpuThrottle, autoExtract, remainOrigin, compatPort, wsOrigins)
+
+	if h.downManager != nil {
+		h.downManager.SetRateLimitKBps(rateLimit)
+		h.downManager.SetCPUThrottleEnabled(cpuThrottle)
+	}
+	if h.compatServer != nil {
+		if compatPort && !h.compatServer.IsRunning() {
+			if err := h.compatServer.Start(); err != nil {
+				logger.Warn("启动 51299 兼容服务失败", zap.Error(err))
+			}
+		} else if !compatPort && h.compatServer.IsRunning() {
+			_ = h.compatServer.Stop(c.Request.Context())
+		}
+	}
 	success(c, config.GetConfig())
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"hwdocsdown/internal/auth"
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
 )
@@ -15,13 +16,19 @@ type Config struct {
 	Port               int    `json:"port"`
 	DownloadDir        string `json:"downloadDir"`
 	MaxConcurrent      int    `json:"maxConcurrent"`
-	FileThreads        int    `json:"fileThreads"`    // 单文件多线程数 1-32，默认 1
-	CrawlerThreads     int    `json:"crawlerThreads"` // 爬虫并发线程数 1-32，默认 8
+	FileThreads        int    `json:"fileThreads"`       // 单文件多线程数 1-32，默认 1
+	CrawlerThreads     int    `json:"crawlerThreads"`    // 爬虫并发线程数 1-32，默认 8
 	RequestDelayMs     int    `json:"requestDelayMs"`
 	CustomCookie       string `json:"customCookie"`
 	AutoSyncCategories bool   `json:"autoSyncCategories"`
-	LogLevel           string `json:"logLevel"` // debug | info | warn | error, 默认 warn
+	LogLevel           string `json:"logLevel"`          // debug | info | warn | error
 	DBPath             string `json:"dbPath"`
+	RateLimitKBps      int    `json:"rateLimitKbps"`     // 全局限速 KB/s，0 不限速
+	EnableCPUThrottle  bool   `json:"enableCpuThrottle"` // CPU >70% 自动退避
+	AutoExtractZip     bool   `json:"autoExtractZip"`    // 下载完成后自动解压
+	RemainOriginZip    bool   `json:"remainOriginZip"`   // 解压后保留原始压缩包
+	CompatICSLitePort  bool   `json:"compatIcsLitePort"` // 启用 127.0.0.1:51299 兼容监听
+	CustomWSOrigins    string `json:"customWsOrigins"`   // 自定义浏览器接管 Origin（逗号/分号分隔）
 }
 
 var (
@@ -52,17 +59,28 @@ func InitConfig(repo *store.Repository) Config {
 		logLevel = "info"
 	}
 
+	rawCookie := repo.GetSetting("custom_cookie", "")
+	if dec, err := auth.DecryptSecret(rawCookie); err == nil {
+		rawCookie = dec
+	}
+
 	cfg := &Config{
 		Port:               8088,
 		DownloadDir:        defaultDownloadDir, // 锁死为固定默认目录，禁止任意修改
 		MaxConcurrent:      getIntSetting(repo, "max_concurrent", 3),
 		FileThreads:        getIntSetting(repo, "file_threads", 1),
 		CrawlerThreads:     getIntSetting(repo, "crawler_threads", 8),
-		RequestDelayMs:     getIntSetting(repo, "request_delay_ms", 500),
-		CustomCookie:       repo.GetSetting("custom_cookie", ""),
+		RequestDelayMs:     getNonNegIntSetting(repo, "request_delay_ms", 500),
+		CustomCookie:       rawCookie,
 		AutoSyncCategories: getBoolSetting(repo, "auto_sync_categories", true),
 		LogLevel:           logLevel,
 		DBPath:             dbPath,
+		RateLimitKBps:      getNonNegIntSetting(repo, "rate_limit_kbps", 0),
+		EnableCPUThrottle:  getBoolSetting(repo, "enable_cpu_throttle", true),
+		AutoExtractZip:     getBoolSetting(repo, "auto_extract_zip", false),
+		RemainOriginZip:    getBoolSetting(repo, "remain_origin_zip", true),
+		CompatICSLitePort:  getBoolSetting(repo, "compat_icslite_port", true),
+		CustomWSOrigins:    repo.GetSetting("custom_ws_origins", ""),
 	}
 
 	GlobalConfig = cfg
@@ -75,6 +93,17 @@ func getIntSetting(repo *store.Repository, key string, defaultVal int) int {
 		return defaultVal
 	}
 	if v, err := strconv.Atoi(str); err == nil && v > 0 {
+		return v
+	}
+	return defaultVal
+}
+
+func getNonNegIntSetting(repo *store.Repository, key string, defaultVal int) int {
+	str := repo.GetSetting(key, "")
+	if str == "" {
+		return defaultVal
+	}
+	if v, err := strconv.Atoi(str); err == nil && v >= 0 {
 		return v
 	}
 	return defaultVal
@@ -124,7 +153,11 @@ func UpdateConfig(repo *store.Repository, maxConcurrent, delayMs int, cookie str
 		repo.SetSetting("request_delay_ms", strconv.Itoa(delayMs))
 	}
 	GlobalConfig.CustomCookie = cookie
-	repo.SetSetting("custom_cookie", cookie)
+	if enc, err := auth.EncryptSecret(cookie); err == nil {
+		repo.SetSetting("custom_cookie", enc)
+	} else {
+		repo.SetSetting("custom_cookie", cookie)
+	}
 
 	GlobalConfig.AutoSyncCategories = autoSync
 	if autoSync {
@@ -138,4 +171,50 @@ func UpdateConfig(repo *store.Repository, maxConcurrent, delayMs int, cookie str
 		repo.SetSetting("log_level", GlobalConfig.LogLevel)
 		logger.SetLevel(GlobalConfig.LogLevel)
 	}
+}
+
+// UpdateExtendedSettings 更新 Phase 2 扩展配置（限速、CPU退避、自动解压、浏览器接管）
+func UpdateExtendedSettings(repo *store.Repository, rateLimitKBps int, enableCPUThrottle, autoExtractZip, remainOriginZip, compatICSLitePort bool, customWSOrigins string) {
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	if GlobalConfig == nil {
+		return
+	}
+	if rateLimitKBps < 0 {
+		rateLimitKBps = 0
+	}
+	GlobalConfig.RateLimitKBps = rateLimitKBps
+	repo.SetSetting("rate_limit_kbps", strconv.Itoa(rateLimitKBps))
+
+	GlobalConfig.EnableCPUThrottle = enableCPUThrottle
+	repo.SetSetting("enable_cpu_throttle", strconv.FormatBool(enableCPUThrottle))
+
+	GlobalConfig.AutoExtractZip = autoExtractZip
+	repo.SetSetting("auto_extract_zip", strconv.FormatBool(autoExtractZip))
+
+	GlobalConfig.RemainOriginZip = remainOriginZip
+	repo.SetSetting("remain_origin_zip", strconv.FormatBool(remainOriginZip))
+
+	GlobalConfig.CompatICSLitePort = compatICSLitePort
+	repo.SetSetting("compat_icslite_port", strconv.FormatBool(compatICSLitePort))
+
+	GlobalConfig.CustomWSOrigins = strings.TrimSpace(customWSOrigins)
+	repo.SetSetting("custom_ws_origins", GlobalConfig.CustomWSOrigins)
+}
+
+// SplitCustomWSOrigins 解析逗号或分号分隔的自定义 WS Origin 主机列表
+func SplitCustomWSOrigins(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	raw = strings.ReplaceAll(raw, ";", ",")
+	parts := strings.Split(raw, ",")
+	var out []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }

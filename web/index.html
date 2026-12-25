@@ -815,10 +815,31 @@
                     >
                       异常/暂停 ({{ downloadStatsCounts.failed }})
                     </button>
+                    <button
+                      @click="downloadTabFilter = 'TRASH'; loadTrashedTasks()"
+                      :class="downloadTabFilter === 'TRASH' ? 'bg-white text-slate-800 font-bold shadow-xs' : 'text-slate-500 hover:text-slate-700'"
+                      class="px-2.5 py-1 rounded-md transition cursor-pointer"
+                    >
+                      回收站 ({{ trashedTasks.length }})
+                    </button>
                   </div>
                 </div>
 
-                <div class="flex items-center space-x-2 text-xs">
+                <div class="flex items-center space-x-2 text-xs flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    @click="pullOfflineQueue"
+                    class="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-md font-medium transition cursor-pointer"
+                  >
+                    <i class="fa-solid fa-cloud-arrow-down mr-1"></i>拉取离线队列
+                  </button>
+                  <button
+                    type="button"
+                    @click="exportTasksCSV"
+                    class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-md font-medium transition cursor-pointer"
+                  >
+                    <i class="fa-solid fa-file-csv mr-1"></i>导出 CSV
+                  </button>
                   <span class="text-slate-500">下载保存目录:</span>
                   <code
                     class="bg-slate-100 text-slate-700 px-2 py-1 rounded font-mono select-all"
@@ -835,8 +856,33 @@
                 </div>
               </div>
 
+              <!-- 回收站视图 -->
+              <div v-if="downloadTabFilter === 'TRASH'" class="space-y-2">
+                <div v-if="trashedTasks.length === 0" class="py-12 text-center text-slate-400 text-sm">
+                  回收站为空
+                </div>
+                <div
+                  v-for="t in trashedTasks"
+                  :key="t.id"
+                  class="flex items-center justify-between p-3 rounded-lg border border-slate-200 bg-slate-50 text-xs"
+                >
+                  <div class="min-w-0 pr-3">
+                    <div class="font-medium text-slate-700 truncate">{{ t.docName || t.fileName }}</div>
+                    <div class="text-slate-400 font-mono truncate">{{ t.id }} · {{ t.fileName }}</div>
+                  </div>
+                  <div class="flex items-center space-x-2 shrink-0">
+                    <button @click="restoreTask(t.id)" class="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer">
+                      恢复
+                    </button>
+                    <button @click="permanentDeleteTask(t.id)" class="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded cursor-pointer">
+                      彻底删除
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <div
-                v-if="sortedAndFilteredDownloadTasks.length === 0"
+                v-else-if="sortedAndFilteredDownloadTasks.length === 0"
                 class="py-16 text-center text-slate-400"
               >
                 <i class="fa-solid fa-inbox text-4xl mb-3 text-slate-300"></i>
@@ -1825,6 +1871,100 @@
               </div>
             </div>
 
+            <!-- Phase 2: Uniportal OAuth2 登录与 DPAPI 加密 -->
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 space-y-4">
+              <div class="flex items-center justify-between">
+                <h3 class="text-base font-bold text-slate-800 flex items-center">
+                  <i class="fa-solid fa-shield-halved text-red-600 mr-2"></i>
+                  华为账号登录（Uniportal OAuth2 + DPAPI 加密）
+                </h3>
+                <span
+                  :class="authStatus.loggedIn ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'"
+                  class="px-2.5 py-1 rounded-full text-xs font-semibold"
+                >
+                  {{ authStatus.loggedIn ? ('已登录' + (authStatus.userName ? ': ' + authStatus.userName : '')) : '未登录' }}
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <button @click="startUniportalLogin" class="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg font-medium cursor-pointer">
+                  <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>打开官方登录窗口
+                </button>
+                <button v-if="authStatus.loggedIn" @click="logoutUniportal" class="px-3.5 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-medium cursor-pointer">
+                  退出登录
+                </button>
+                <span class="text-slate-400 font-mono">DeviceID: {{ authStatus.deviceId || '-' }}</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <input
+                  v-model="manualMToken"
+                  type="password"
+                  placeholder="可选：粘贴官方登录后获得的 mtoken 交换 25 分钟自动续期 SSO Token"
+                  class="flex-1 px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500"
+                />
+                <button @click="submitManualMToken" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs cursor-pointer">
+                  交换 Token
+                </button>
+              </div>
+            </div>
+
+            <!-- Phase 2: 浏览器下载接管与下载引擎策略 -->
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 space-y-4">
+              <h3 class="text-base font-bold text-slate-800 flex items-center">
+                <i class="fa-solid fa-plug text-blue-600 mr-2"></i>
+                浏览器下载接管（ICSLite 51299 兼容协议）与引擎策略
+              </h3>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div class="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="font-semibold text-slate-700">HWToolICSLite:// 协议注册</span>
+                    <span :class="browserDLStatus.protocol?.registered ? 'text-emerald-600 font-semibold' : 'text-slate-400'">
+                      {{ browserDLStatus.protocol?.registered ? '已注册' : (browserDLStatus.protocol?.supported ? '未注册' : '仅 Windows') }}
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button @click="registerProtocol" class="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded cursor-pointer">注册协议</button>
+                    <button @click="unregisterProtocol" class="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded cursor-pointer">注销</button>
+                  </div>
+                </div>
+                <div class="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="font-semibold text-slate-700">127.0.0.1:51299 WS 兼容监听</span>
+                    <span :class="browserDLStatus.compatRunning ? 'text-emerald-600 font-semibold' : 'text-slate-400'">
+                      {{ browserDLStatus.compatRunning ? '运行中' : '已停止' }}
+                    </span>
+                  </div>
+                  <label class="inline-flex items-center space-x-2 cursor-pointer">
+                    <input type="checkbox" v-model="configForm.compatIcsLitePort" class="rounded" />
+                    <span class="text-slate-600">启动时自动开启 51299 兼容端口</span>
+                  </label>
+                </div>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div>
+                  <label class="block text-slate-600 font-medium mb-1">全局限速 (KB/s，0 为不限速)</label>
+                  <input type="number" min="0" v-model.number="configForm.rateLimitKbps" class="w-full px-3 py-1.5 border border-slate-300 rounded-lg" />
+                </div>
+                <div>
+                  <label class="block text-slate-600 font-medium mb-1">自定义 WS Origin 白名单 (逗号分隔)</label>
+                  <input type="text" v-model="configForm.customWsOrigins" placeholder="例如: custom.corp.local" class="w-full px-3 py-1.5 border border-slate-300 rounded-lg" />
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-6 text-xs text-slate-700">
+                <label class="inline-flex items-center space-x-2 cursor-pointer">
+                  <input type="checkbox" v-model="configForm.enableCpuThrottle" class="rounded" />
+                  <span>CPU &gt;70% 自动退避保护</span>
+                </label>
+                <label class="inline-flex items-center space-x-2 cursor-pointer">
+                  <input type="checkbox" v-model="configForm.autoExtractZip" class="rounded" />
+                  <span>下载完成后自动解压 ZIP/HDX/HWICS</span>
+                </label>
+                <label class="inline-flex items-center space-x-2 cursor-pointer">
+                  <input type="checkbox" v-model="configForm.remainOriginZip" class="rounded" />
+                  <span>解压后保留原始压缩包</span>
+                </label>
+              </div>
+            </div>
+
             <!-- 保存按钮固定栏 -->
             <div class="flex items-center justify-between pt-2">
               <button
@@ -2341,6 +2481,12 @@
             customCookie: "",
             autoSyncCategories: true,
             logLevel: "warn",
+            rateLimitKbps: 0,
+            enableCpuThrottle: true,
+            autoExtractZip: false,
+            remainOriginZip: true,
+            compatIcsLitePort: true,
+            customWsOrigins: "",
           });
           const configForm = ref({
             downloadDir: "",
@@ -2351,7 +2497,103 @@
             customCookie: "",
             autoSyncCategories: true,
             logLevel: "warn",
+            rateLimitKbps: 0,
+            enableCpuThrottle: true,
+            autoExtractZip: false,
+            remainOriginZip: true,
+            compatIcsLitePort: true,
+            customWsOrigins: "",
           });
+
+          // ---------------- Phase 2: 认证、浏览器接管、回收站、导出 ----------------
+          const authStatus = ref({ loggedIn: false, userName: "", deviceId: "" });
+          const manualMToken = ref("");
+          const browserDLStatus = ref({ protocol: { supported: false, registered: false }, compatRunning: false });
+          const trashedTasks = ref([]);
+
+          const loadAuthStatus = async () => {
+            try {
+              const res = await fetch("/api/auth/status").then((r) => r.json());
+              if (res.code === 0 && res.data) authStatus.value = res.data;
+            } catch (e) {}
+          };
+          const startUniportalLogin = async () => {
+            const res = await fetch("/api/auth/login/start", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ lang: "zh", openWindow: true }),
+            }).then((r) => r.json());
+            if (res.code === 0) showToast("已打开官方华为账号登录窗口");
+            else showToast(res.message || "打开登录窗口失败", "error");
+          };
+          const submitManualMToken = async () => {
+            if (!manualMToken.value.trim()) {
+              showToast("请输入 mtoken", "error");
+              return;
+            }
+            const res = await fetch("/api/auth/mtoken-callback", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mtoken: manualMToken.value.trim() }),
+            }).then((r) => r.json());
+            if (res.code === 0) {
+              authStatus.value = res.data;
+              manualMToken.value = "";
+              showToast("OAuth2 登录成功，凭据已使用 DPAPI 加密保存");
+            } else {
+              showToast(res.message || "登录失败", "error");
+            }
+          };
+          const logoutUniportal = async () => {
+            const res = await fetch("/api/auth/logout", { method: "POST" }).then((r) => r.json());
+            if (res.code === 0) {
+              authStatus.value = res.data;
+              showToast("已退出华为账号登录");
+            }
+          };
+          const loadBrowserDLStatus = async () => {
+            try {
+              const res = await fetch("/api/browser-dl/status").then((r) => r.json());
+              if (res.code === 0 && res.data) browserDLStatus.value = res.data;
+            } catch (e) {}
+          };
+          const registerProtocol = async () => {
+            const res = await fetch("/api/browser-dl/register", { method: "POST" }).then((r) => r.json());
+            if (res.code === 0) { showToast("HWToolICSLite:// 协议注册成功"); loadBrowserDLStatus(); }
+            else showToast(res.message || "注册失败", "error");
+          };
+          const unregisterProtocol = async () => {
+            const res = await fetch("/api/browser-dl/unregister", { method: "POST" }).then((r) => r.json());
+            if (res.code === 0) { showToast("已注销协议"); loadBrowserDLStatus(); }
+            else showToast(res.message || "注销失败", "error");
+          };
+          const pullOfflineQueue = async () => {
+            const res = await fetch("/api/browser-dl/offline-queue/pull", { method: "POST" }).then((r) => r.json());
+            if (res.code === 0 && res.data) {
+              showToast(`云端离线队列共 ${res.data.total} 项，已入队 ${res.data.added} 项`);
+              loadTasks();
+            } else {
+              showToast(res.message || "拉取离线队列失败（请先登录华为账号）", "error");
+            }
+          };
+          const exportTasksCSV = () => {
+            window.open("/api/tasks/export", "_blank");
+          };
+          const loadTrashedTasks = async () => {
+            try {
+              const res = await fetch("/api/tasks/trash").then((r) => r.json());
+              if (res.code === 0 && Array.isArray(res.data)) trashedTasks.value = res.data;
+            } catch (e) {}
+          };
+          const restoreTask = async (id) => {
+            const res = await fetch(`/api/tasks/${id}/restore`, { method: "POST" }).then((r) => r.json());
+            if (res.code === 0) { showToast("已恢复任务"); loadTrashedTasks(); loadTasks(); }
+          };
+          const permanentDeleteTask = async (id) => {
+            if (!confirm("确定彻底删除该任务记录？")) return;
+            const res = await fetch(`/api/tasks/${id}/permanent`, { method: "DELETE" }).then((r) => r.json());
+            if (res.code === 0) { showToast("已彻底删除"); loadTrashedTasks(); }
+          };
 
           // Toast
           const toast = ref({ show: false, message: "", type: "success" });
@@ -3131,6 +3373,11 @@
             ws.onmessage = (e) => {
               try {
                 const msg = JSON.parse(e.data);
+                if (msg.type === "SWITCH_TAB" && msg.data && msg.data.tab) {
+                  activeTab.value = msg.data.tab;
+                  loadTasks();
+                  return;
+                }
                 if (msg.type === "DOWNLOAD_PROGRESS" && msg.data) {
                   const event = msg.data;
                   const idx = downloadTasks.value.findIndex(
@@ -3415,12 +3662,15 @@
 
           onMounted(async () => {
             await loadSettings();
+            await loadAuthStatus();
+            await loadBrowserDLStatus();
             await fetchStats();
             await fetchCategories();
             await checkCategorySyncStatus();
             await loadDocuments();
             await loadLocalLibraries();
             await loadTasks();
+            await loadTrashedTasks();
             await checkCrawlStatus();
             setInterval(checkCrawlStatus, 4000);
             setInterval(checkCategorySyncStatus, 3000);
@@ -3537,6 +3787,22 @@
             selectICSLiteProduct,
             searchICSLiteDocs,
             openRedirectLink,
+            authStatus,
+            manualMToken,
+            browserDLStatus,
+            trashedTasks,
+            loadAuthStatus,
+            startUniportalLogin,
+            submitManualMToken,
+            logoutUniportal,
+            loadBrowserDLStatus,
+            registerProtocol,
+            unregisterProtocol,
+            pullOfflineQueue,
+            exportTasksCSV,
+            loadTrashedTasks,
+            restoreTask,
+            permanentDeleteTask,
           };
         },
       }).mount("#app");

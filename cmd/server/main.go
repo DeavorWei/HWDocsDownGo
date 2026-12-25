@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,6 +17,8 @@ import (
 	"go.uber.org/zap"
 
 	"hwdocsdown/internal/api"
+	"hwdocsdown/internal/auth"
+	"hwdocsdown/internal/browserdl"
 	"hwdocsdown/internal/config"
 	"hwdocsdown/internal/crawler"
 	"hwdocsdown/internal/downloader"
@@ -25,13 +28,40 @@ import (
 	"hwdocsdown/web"
 )
 
+type browserTaskAdapter struct {
+	dm *downloader.DownloadManager
+}
+
+func (a browserTaskAdapter) EnqueueBrowserTask(t browserdl.TaskDTO) (string, error) {
+	task, err := a.dm.AddDirectURLTask(t.FileName, t.DownloadURL, t.DownloadDir, t.TaskType)
+	if err != nil {
+		return "", err
+	}
+	return task.ID, nil
+}
+
+func (a browserTaskAdapter) HasDuplicateTask(fileName, downloadURL string) bool {
+	return a.dm.HasDuplicateTask(fileName, downloadURL)
+}
+
 func main() {
 	port := flag.Int("port", 8088, "HTTP Server 监听端口")
 	dbPath := flag.String("db", filepath.Join(".", "HWDDGoData", "hwdocs.db"), "SQLite 数据库路径")
 	logDir := flag.String("log", filepath.Join(".", "HWDDGoData", "logs"), "日志保存目录")
 	debug := flag.Bool("debug", false, "是否开启 Debug 调试日志")
 	noBrowser := flag.Bool("no-browser", false, "启动后不自动打开浏览器")
+	dlStart := flag.Bool("dl-start", false, "静默拉起模式（供浏览器 HWToolICSLite:// 协议调用）")
 	flag.Parse()
+
+	if *dlStart {
+		*noBrowser = true
+		// 若已有实例正在监听主端口，则静默退出，由现有实例承接浏览器 WS 推送
+		probeAddr := fmt.Sprintf("127.0.0.1:%d", *port)
+		if conn, err := net.DialTimeout("tcp", probeAddr, 300*time.Millisecond); err == nil {
+			_ = conn.Close()
+			return
+		}
+	}
 
 	// 1. 初始化 Zap 高性能日志记录器 (启动转储 log.log 为 日期+时间.log，默认级别 info)
 	_, err := logger.InitLogger(*logDir, *debug, "info")
@@ -76,14 +106,25 @@ func main() {
 		zap.Bool("autoSyncCategories", cfg.AutoSyncCategories),
 	)
 
-	// 4. 初始化爬虫引擎与业务模块
+	// 4. 初始化爬虫引擎、认证、下载与浏览器接管模块
+	appCtx, appCancel := context.WithCancel(context.Background())
+	uniportalAuth := auth.NewUniportalAuth(repo)
+	uniportalAuth.StartAutoRefresher(appCtx)
+
 	httpClient := crawler.NewHttpClient()
+	httpClient.SetAuthProvider(uniportalAuth)
 	catCrawler := crawler.NewCategoryCrawler(httpClient, repo)
 	docCrawler := crawler.NewDocCrawler(httpClient, repo)
 	icsLiteClient := crawler.NewICSLiteClient(httpClient, repo)
 	crawlerEngine := crawler.NewCrawlerEngine(catCrawler, docCrawler, repo)
 	downManager := downloader.NewDownloadManager(repo, docCrawler)
+	downManager.SetAuthProvider(uniportalAuth)
 	localScanner := scanner.NewLocalScanner(repo)
+	downManager.SetOnExtractComplete(func(dir string) {
+		logger.SafeGo("post-extract-scan", func() {
+			_, _ = localScanner.ScanDirectory(dir)
+		})
+	})
 
 	// 5. 初始化 HTTP 服务与嵌入式 Web UI
 	quit := make(chan os.Signal, 1)
@@ -91,6 +132,25 @@ func main() {
 
 	handler := api.NewServerHandler(repo, catCrawler, docCrawler, crawlerEngine, downManager, localScanner, quit)
 	handler.SetICSLiteClient(icsLiteClient)
+
+	browserHandler := browserdl.NewHandler(browserTaskAdapter{dm: downManager}, browserdl.ConfigProvider{
+		GetDefaultDir: func() string { return config.GetConfig().DownloadDir },
+		GetCustomOrigins: func() []string {
+			return config.SplitCustomWSOrigins(config.GetConfig().CustomWSOrigins)
+		},
+		OnOpenDownloadTab: func() {
+			handler.BroadcastSwitchTab("downloads")
+		},
+	})
+	compatServer := browserdl.NewCompatServer(browserdl.CompatDefaultAddr, browserHandler)
+	if cfg.CompatICSLitePort || *dlStart {
+		if err := compatServer.Start(); err != nil {
+			logger.Warn("启动 ICSLite 51299 兼容服务失败（可能端口已被占用）", zap.Error(err))
+		}
+	}
+	offlineQueue := browserdl.NewOfflineQueueClient(httpClient)
+	handler.SetPhase2Components(uniportalAuth, browserHandler, compatServer, offlineQueue)
+
 	staticFS := web.GetStaticFS()
 	router := api.SetupRouter(handler, staticFS)
 
@@ -151,6 +211,10 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("HTTP 服务关闭超时", zap.Error(err))
 	}
+
+	// 10.1b 停止 51299 兼容服务与后台认证续期
+	_ = compatServer.Stop(shutdownCtx)
+	appCancel()
 
 	// 10.2 停止爬虫任务（保留暂停断点，便于下次启动继续）
 	crawlerEngine.StopForShutdown()

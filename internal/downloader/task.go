@@ -26,13 +26,18 @@ import (
 )
 
 type DownloadTaskRunner struct {
-	task        *store.DownloadTask
-	repo        *store.Repository
-	docCrawler  *crawler.DocCrawler
-	ctx         context.Context
-	cancel      context.CancelFunc
-	onProgress  func(event ProgressEvent)
-	downloadDir string
+	task              *store.DownloadTask
+	repo              *store.Repository
+	docCrawler        *crawler.DocCrawler
+	authProvider      crawler.AuthProvider
+	rateLimiter       *RateLimiter
+	cpuMonitor        *CPUMonitor
+	onExtractComplete func(dir string)
+	smoother          *SpeedSmoother
+	ctx               context.Context
+	cancel            context.CancelFunc
+	onProgress        func(event ProgressEvent)
+	downloadDir       string
 }
 
 func NewTaskRunner(
@@ -47,11 +52,25 @@ func NewTaskRunner(
 		task:        task,
 		repo:        repo,
 		docCrawler:  docCrawler,
+		smoother:    NewSpeedSmoother(20),
 		ctx:         ctx,
 		cancel:      cancel,
 		onProgress:  onProgress,
 		downloadDir: downloadDir,
 	}
+}
+
+// SetRuntimeExtras 注入动态 OAuth2、限速器、CPU 退避器及解压回调
+func (r *DownloadTaskRunner) SetRuntimeExtras(
+	authProvider crawler.AuthProvider,
+	rateLimiter *RateLimiter,
+	cpuMonitor *CPUMonitor,
+	onExtractComplete func(dir string),
+) {
+	r.authProvider = authProvider
+	r.rateLimiter = rateLimiter
+	r.cpuMonitor = cpuMonitor
+	r.onExtractComplete = onExtractComplete
 }
 
 func (r *DownloadTaskRunner) Cancel() {
@@ -96,8 +115,17 @@ func (r *DownloadTaskRunner) Run() error {
 	fileName = sanitizeFileName(fileName)
 
 	// 【关键修复】：保存路径使用 [NID]文件名 隔离，杜绝不同产品同名手册覆写删除先前文件
+	targetDir := r.downloadDir
+	if customDir := strings.TrimSpace(r.task.DownloadDir); customDir != "" {
+		cleanBase := filepath.Clean(r.downloadDir)
+		cleanTarget := filepath.Clean(customDir)
+		if rel, rErr := filepath.Rel(cleanBase, cleanTarget); rErr == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			targetDir = cleanTarget
+		}
+	}
+	_ = os.MkdirAll(targetDir, 0755)
 	uniqueName := fmt.Sprintf("[%s]%s", r.task.DocNID, fileName)
-	finalPath := filepath.Join(r.downloadDir, uniqueName)
+	finalPath := filepath.Join(targetDir, uniqueName)
 	tempPath := finalPath + ".tmp"
 	r.task.FileName = fileName
 	r.task.SavePath = finalPath
@@ -132,28 +160,50 @@ func (r *DownloadTaskRunner) Run() error {
 				zap.Int("threads", fileThreads),
 				zap.Int64("totalBytes", totalBytes),
 			)
-			return r.downloadMultiThread(downloadURL, tempPath, finalPath, totalBytes, fileThreads)
+			err := r.downloadMultiThread(downloadURL, tempPath, finalPath, totalBytes, fileThreads)
+			if err != nil && r.ctx.Err() == nil && ClassifyDownloadSource(downloadURL, "") == "houp" {
+				if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
+					logger.Warn("HOUP 节点下载失败，自动回退官网下载直链", zap.String("fallback", fbURL))
+					return r.downloadSingleThread(fbURL, tempPath, finalPath)
+				}
+			}
+			return err
 		}
 	}
 
-	// 4. 默认或单线程下载
-	return r.downloadSingleThread(downloadURL, tempPath, finalPath)
+	// 4. 默认或单线程下载（HOUP 节点网络错误自动回退官网下载链接）
+	err := r.downloadSingleThread(downloadURL, tempPath, finalPath)
+	if err != nil && r.ctx.Err() == nil && ClassifyDownloadSource(downloadURL, "") == "houp" {
+		if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
+			logger.Warn("HOUP 节点下载失败，自动回退官网下载直链", zap.String("fallback", fbURL))
+			return r.downloadSingleThread(fbURL, tempPath, finalPath)
+		}
+	}
+	return err
 }
 
 func (r *DownloadTaskRunner) applyHeaders(req *http.Request) {
 	cfg := config.GetConfig()
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
 	req.Header.Set("Referer", fmt.Sprintf("https://support.huawei.com/enterprise/zh/doc/%s", r.task.DocNID))
-	cookieStr := "supportelang=zh; lang=zh; support_last_vist=enterprise; browsehappy=browsehappy"
+	cookieParts := []string{"supportelang=zh; lang=zh; support_last_vist=enterprise; browsehappy=browsehappy"}
+	if r.authProvider != nil {
+		if ssoCookie := strings.TrimSpace(r.authProvider.GetSSOCookie()); ssoCookie != "" {
+			cookieParts = append(cookieParts, ssoCookie)
+		}
+		if ssoUUID := strings.TrimSpace(r.authProvider.GetSSOUUID()); ssoUUID != "" && strings.Contains(req.URL.Path, "/icsliteweb/") {
+			req.Header.Set("ssouuid", ssoUUID)
+		}
+	}
 	if strings.TrimSpace(cfg.CustomCookie) != "" {
 		cleaned := strings.ReplaceAll(cfg.CustomCookie, "\r", "")
 		cleaned = strings.ReplaceAll(cleaned, "\n", " ")
 		cleaned = strings.TrimSpace(cleaned)
 		if cleaned != "" {
-			cookieStr = cookieStr + "; " + cleaned
+			cookieParts = append(cookieParts, cleaned)
 		}
 	}
-	req.Header.Set("Cookie", cookieStr)
+	req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
 }
 
 func newDownloadHttpClient(timeout time.Duration, maxIdleConns int) *http.Client {
@@ -271,29 +321,42 @@ func (r *DownloadTaskRunner) probeRangeSupport(downloadURL string) (int64, bool)
 func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPath string, totalBytes int64, numThreads int) error {
 	r.task.TotalBytes = totalBytes
 
-	// 预先创建并调整临时文件大小
-	file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
-		r.fail(fmt.Sprintf("创建临时文件失败: %v", err))
-		return err
-	}
-	if err := file.Truncate(totalBytes); err != nil {
+	// 加载或初始化分片断点续传状态 (.info 原子持久化)
+	chunkState := LoadChunkState(tempPath, downloadURL, totalBytes)
+	if chunkState == nil {
+		// 预先创建并调整临时文件大小
+		file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_RDWR, 0644)
+		if err != nil {
+			r.fail(fmt.Sprintf("创建临时文件失败: %v", err))
+			return err
+		}
+		if err := file.Truncate(totalBytes); err != nil {
+			file.Close()
+			r.fail(fmt.Sprintf("预分配文件空间失败: %v", err))
+			return err
+		}
 		file.Close()
-		r.fail(fmt.Sprintf("预分配文件空间失败: %v", err))
-		return err
-	}
-	file.Close()
 
-	var downloadedBytes int64
-	chunkSize := totalBytes / int64(numThreads)
+		chunkSize := totalBytes / int64(numThreads)
+		if totalBytes >= DefaultChunkSize*2 {
+			chunkSize = DefaultChunkSize
+		}
+		if chunkSize <= 0 {
+			chunkSize = totalBytes
+		}
+		chunkState = BuildChunkPlan(downloadURL, totalBytes, chunkSize)
+		_ = chunkState.SaveAtomic(tempPath)
+	}
+
+	var downloadedBytes int64 = chunkState.TotalDownloaded()
 
 	ctx, cancel := context.WithCancel(r.ctx)
 	defer cancel()
 
 	var wg sync.WaitGroup
-	errChan := make(chan error, numThreads)
+	errChan := make(chan error, len(chunkState.Chunks)+1)
 
-	// 进度与速度统计定时器
+	// 进度与速度统计定时器 + 2s 周期性原子刷新 .info
 	stopTicker := make(chan struct{})
 	tickerDone := make(chan struct{})
 	go func() {
@@ -301,7 +364,8 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		lastTime := time.Now()
-		var lastBytes int64
+		lastSave := time.Now()
+		lastBytes := downloadedBytes
 
 		for {
 			select {
@@ -313,11 +377,18 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 				current := atomic.LoadInt64(&downloadedBytes)
 				elapsed := now.Sub(lastTime).Seconds()
 				if elapsed > 0 {
-					speedKBps := float64(current-lastBytes) / elapsed / 1024.0
+					rawSpeed := float64(current-lastBytes) / elapsed / 1024.0
+					if r.smoother != nil {
+						rawSpeed = r.smoother.Add(rawSpeed)
+					}
 					r.task.DownloadedBytes = current
-					r.notifyProgress(speedKBps)
+					r.notifyProgress(rawSpeed)
 					lastTime = now
 					lastBytes = current
+				}
+				if now.Sub(lastSave) >= 2*time.Second {
+					_ = chunkState.SaveAtomic(tempPath)
+					lastSave = now
 				}
 			}
 		}
@@ -335,22 +406,28 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	var diagMu sync.Mutex
 	var diagErrCode, diagRedirectURL, diagSHA256 string
 	var needCleanupTemp atomic.Bool
+	workerSem := make(chan struct{}, numThreads)
 
-	for i := 0; i < numThreads; i++ {
-		startByte := int64(i) * chunkSize
-		endByte := int64(i+1)*chunkSize - 1
-		if i == numThreads-1 {
-			endByte = totalBytes - 1
+	for i := range chunkState.Chunks {
+		ch := chunkState.Chunks[i]
+		if ch.Done {
+			continue
+		}
+		startByte := ch.Start + ch.Downloaded
+		endByte := ch.End
+		if startByte > endByte {
+			chunkState.UpdateChunkProgress(ch.Index, ch.End-ch.Start+1, true)
+			continue
 		}
 
 		wg.Add(1)
-		go func(chunkIdx int, start, end int64) {
+		go func(chunkIdx int, origStart, origEnd, start, already int64) {
 			defer wg.Done()
-
 			select {
+			case workerSem <- struct{}{}:
+				defer func() { <-workerSem }()
 			case <-ctx.Done():
 				return
-			default:
 			}
 
 			f, openErr := os.OpenFile(tempPath, os.O_WRONLY, 0644)
@@ -403,7 +480,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 				return
 			}
 			r.applyHeaders(req)
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, origEnd))
 
 			resp, doErr := chunkClient.Do(req)
 			if doErr != nil {
@@ -479,16 +556,30 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 
 			buf := make([]byte, 64*1024)
 			currentOffset := start
+			chunkDownloaded := already
 
 			for {
 				select {
 				case <-ctx.Done():
+					chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
 					return
 				default:
+				}
+				if r.cpuMonitor != nil {
+					if err := r.cpuMonitor.WaitIfThrottled(ctx); err != nil {
+						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+						return
+					}
 				}
 
 				n, rErr := resp.Body.Read(buf)
 				if n > 0 {
+					if r.rateLimiter != nil {
+						if err := r.rateLimiter.Wait(ctx, n); err != nil {
+							chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+							return
+						}
+					}
 					if _, wErr := f.WriteAt(buf[:n], currentOffset); wErr != nil {
 						select {
 						case errChan <- fmt.Errorf("分片 %d 写入错误: %w", chunkIdx, wErr):
@@ -498,13 +589,18 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 						return
 					}
 					currentOffset += int64(n)
+					chunkDownloaded += int64(n)
 					atomic.AddInt64(&downloadedBytes, int64(n))
+					chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
 				}
 
 				if rErr != nil {
 					if rErr == io.EOF {
+						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, true)
+						_ = chunkState.SaveAtomic(tempPath)
 						break
 					}
+					chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
 					if ctx.Err() == nil {
 						select {
 						case errChan <- fmt.Errorf("分片 %d 读取中断: %w", chunkIdx, rErr):
@@ -515,12 +611,13 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 					return
 				}
 			}
-		}(i, startByte, endByte)
+		}(ch.Index, ch.Start, ch.End, startByte, ch.Downloaded)
 	}
 
 	wg.Wait()
 	close(stopTicker)
 	<-tickerDone
+	_ = chunkState.SaveAtomic(tempPath)
 
 	diagMu.Lock()
 	if diagSHA256 != "" {
@@ -541,6 +638,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	case err := <-errChan:
 		if needCleanupTemp.Load() {
 			_ = os.Remove(tempPath)
+			RemoveChunkState(tempPath)
 		}
 		if r.task.ErrorCode != "" || r.task.SHA256 != "" {
 			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
@@ -567,12 +665,13 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, "", "", actualSHA, "verified")
 	}
 
-	// 重命名为正式文件
+	// 重命名为正式文件并清理续传元数据
 	os.Remove(finalPath)
 	if err := os.Rename(tempPath, finalPath); err != nil {
 		r.fail(fmt.Sprintf("重命名文件失败: %v", err))
 		return err
 	}
+	RemoveChunkState(tempPath)
 
 	// 完成处理
 	r.task.Status = int(StatusCompleted)
@@ -581,6 +680,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	r.task.SpeedKBps = 0
 	r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName)
 	r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath)
+	r.maybeAutoExtract(finalPath)
 
 	r.notifyProgress(0)
 	logger.Info("多线程文档下载完成",
@@ -701,9 +801,21 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 			return nil
 		default:
 		}
+		if r.cpuMonitor != nil {
+			if err := r.cpuMonitor.WaitIfThrottled(r.ctx); err != nil {
+				r.pause()
+				return nil
+			}
+		}
 
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if r.rateLimiter != nil {
+				if err := r.rateLimiter.Wait(r.ctx, n); err != nil {
+					r.pause()
+					return nil
+				}
+			}
 			// 如果是首个数据块，检查是否为 HTML 网页/登录页
 			if downloadedSoFar == 0 {
 				if isHtml, reason := isHtmlOrAuthPage(resp, buf[:n]); isHtml {
@@ -726,8 +838,11 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 			now := time.Now()
 			elapsed := now.Sub(lastTime)
 			if elapsed >= 500*time.Millisecond {
-				speedKBps := float64(bytesSinceLastTime) / elapsed.Seconds() / 1024.0
-				r.notifyProgress(speedKBps)
+				rawSpeed := float64(bytesSinceLastTime) / elapsed.Seconds() / 1024.0
+				if r.smoother != nil {
+					rawSpeed = r.smoother.Add(rawSpeed)
+				}
+				r.notifyProgress(rawSpeed)
 				lastTime = now
 				bytesSinceLastTime = 0
 			}
@@ -797,6 +912,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 	r.task.SpeedKBps = 0
 	r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName)
 	r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath)
+	r.maybeAutoExtract(finalPath)
 
 	r.notifyProgress(0)
 	logger.Info("文档下载完成",
@@ -805,6 +921,31 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 		zap.Int64("bytes", totalBytes),
 	)
 	return nil
+}
+
+func (r *DownloadTaskRunner) maybeAutoExtract(finalPath string) {
+	cfg := config.GetConfig()
+	if !cfg.AutoExtractZip {
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(finalPath))
+	if ext != ".zip" && ext != ".hdx" && ext != ".hwics" {
+		return
+	}
+	unzipDir := strings.TrimSuffix(finalPath, filepath.Ext(finalPath))
+	if err := ExtractZipSafe(finalPath, unzipDir); err != nil {
+		logger.Warn("下载后自动解压失败", zap.String("path", finalPath), zap.Error(err))
+		return
+	}
+	r.task.UnzipPath = unzipDir
+	_ = r.repo.UpdateDownloadTaskUnzipPath(r.task.ID, unzipDir)
+	if !cfg.RemainOriginZip && ext == ".zip" {
+		_ = os.Remove(finalPath)
+	}
+	logger.Info("下载后自动解压完成", zap.String("unzipDir", unzipDir))
+	if r.onExtractComplete != nil {
+		r.onExtractComplete(filepath.Dir(finalPath))
+	}
 }
 
 func (r *DownloadTaskRunner) notifyProgress(speedKBps float64) {

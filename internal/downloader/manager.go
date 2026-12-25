@@ -1,7 +1,12 @@
 package downloader
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,29 +19,66 @@ import (
 )
 
 type DownloadManager struct {
-	repo       *store.Repository
-	docCrawler *crawler.DocCrawler
-	runners    map[string]*DownloadTaskRunner
-	queuedSet  map[string]bool
-	taskQueue  chan string // taskId 队列
-	mu         sync.Mutex
-	listeners  []func(event ProgressEvent)
-	listenerMu sync.RWMutex
-	stopChan   chan struct{}
-	stopOnce   sync.Once
+	repo              *store.Repository
+	docCrawler        *crawler.DocCrawler
+	authProvider      crawler.AuthProvider
+	rateLimiter       *RateLimiter
+	cpuMonitor        *CPUMonitor
+	onExtractComplete func(dir string)
+	runners           map[string]*DownloadTaskRunner
+	queuedSet         map[string]bool
+	taskQueue         chan string // taskId 队列
+	mu                sync.Mutex
+	listeners         []func(event ProgressEvent)
+	listenerMu        sync.RWMutex
+	stopChan          chan struct{}
+	stopOnce          sync.Once
 }
 
 func NewDownloadManager(repo *store.Repository, docCrawler *crawler.DocCrawler) *DownloadManager {
+	cfg := config.GetConfig()
+	cpuMon := NewCPUMonitor(cfg.EnableCPUThrottle)
+	cpuMon.Start()
 	dm := &DownloadManager{
-		repo:       repo,
-		docCrawler: docCrawler,
-		runners:    make(map[string]*DownloadTaskRunner),
-		queuedSet:  make(map[string]bool),
-		taskQueue:  make(chan string, 2000),
-		stopChan:   make(chan struct{}),
+		repo:        repo,
+		docCrawler:  docCrawler,
+		rateLimiter: NewRateLimiter(cfg.RateLimitKBps),
+		cpuMonitor:  cpuMon,
+		runners:     make(map[string]*DownloadTaskRunner),
+		queuedSet:   make(map[string]bool),
+		taskQueue:   make(chan string, 2000),
+		stopChan:    make(chan struct{}),
 	}
 	logger.SafeGo("download-worker-loop", dm.workerLoop)
 	return dm
+}
+
+// SetAuthProvider 绑定动态 OAuth2 SSO 认证提供者
+func (dm *DownloadManager) SetAuthProvider(p crawler.AuthProvider) {
+	dm.mu.Lock()
+	dm.authProvider = p
+	dm.mu.Unlock()
+}
+
+// SetRateLimitKBps 动态设置全局下载限速（KB/s，0 不限速）
+func (dm *DownloadManager) SetRateLimitKBps(kbps int) {
+	if dm.rateLimiter != nil {
+		dm.rateLimiter.SetLimitKBps(kbps)
+	}
+}
+
+// SetCPUThrottleEnabled 动态开关 CPU 退避保护
+func (dm *DownloadManager) SetCPUThrottleEnabled(enabled bool) {
+	if dm.cpuMonitor != nil {
+		dm.cpuMonitor.SetEnabled(enabled)
+	}
+}
+
+// SetOnExtractComplete 设置解压完成后回调（用于自动触发本地扫描入库）
+func (dm *DownloadManager) SetOnExtractComplete(fn func(dir string)) {
+	dm.mu.Lock()
+	dm.onExtractComplete = fn
+	dm.mu.Unlock()
 }
 
 // Subscribe 订阅下载进度事件
@@ -77,6 +119,9 @@ func (dm *DownloadManager) AddTask(doc *store.Document) (*store.DownloadTask, er
 		DocName:         doc.Name,
 		DocType:         doc.DocType,
 		FileName:        doc.FileName,
+		DownloadURL:     doc.DownloadURL,
+		SourceType:      ClassifyDownloadSource(doc.DownloadURL, doc.PartNo),
+		PlacePath:       doc.PlacePath,
 		TotalBytes:      doc.FileSizeBytes,
 		DownloadedBytes: 0,
 		Status:          int(StatusQueued),
@@ -168,11 +213,105 @@ func (dm *DownloadManager) ResumeTask(taskID string) error {
 	return nil
 }
 
+// AddDirectURLTask 添加浏览器接管或软件直链下载任务
+func (dm *DownloadManager) AddDirectURLTask(fileName, downloadURL, downloadDir, sourceType string) (*store.DownloadTask, error) {
+	cleanURL := strings.TrimSpace(downloadURL)
+	if cleanURL == "" {
+		return nil, fmt.Errorf("downloadUrl 不能为空")
+	}
+	sum := sha1.Sum([]byte(cleanURL + "|" + fileName))
+	shortHash := strings.ToUpper(hex.EncodeToString(sum[:6]))
+	nid := "URL_" + shortHash
+	taskID := "TASK-" + nid
+
+	if sourceType == "" {
+		sourceType = ClassifyDownloadSource(cleanURL, "")
+	}
+	docType := strings.ToUpper(strings.TrimPrefix(filepath.Ext(fileName), "."))
+	if docType == "" {
+		docType = strings.ToUpper(sourceType)
+	}
+
+	dm.mu.Lock()
+	if dm.queuedSet[taskID] {
+		dm.mu.Unlock()
+		return dm.repo.GetDownloadTaskByID(taskID)
+	}
+	task := &store.DownloadTask{
+		ID:            taskID,
+		DocNID:        nid,
+		DocName:       fileName,
+		DocType:       docType,
+		FileName:      fileName,
+		DownloadURL:   cleanURL,
+		DownloadDir:   strings.TrimSpace(downloadDir),
+		SourceType:    sourceType,
+		Status:        int(StatusQueued),
+		DeletedAtSoft: nil,
+		CreatedAt:     time.Now(),
+		UpdatedAt:     time.Now(),
+	}
+	if task.DocName == "" {
+		task.DocName = nid
+	}
+	if err := dm.repo.CreateDownloadTask(task); err != nil {
+		dm.mu.Unlock()
+		return nil, err
+	}
+	dm.queuedSet[taskID] = true
+	dm.mu.Unlock()
+
+	select {
+	case dm.taskQueue <- taskID:
+	default:
+		logger.SafeGo("async-enqueue-"+taskID, func() {
+			dm.taskQueue <- taskID
+		})
+	}
+	logger.Info("已入队直链下载任务", zap.String("taskId", taskID), zap.String("fileName", fileName), zap.String("sourceType", sourceType))
+	return task, nil
+}
+
+// HasDuplicateTask 检查是否已有同名或同直链的活跃/已完成任务
+func (dm *DownloadManager) HasDuplicateTask(fileName, downloadURL string) bool {
+	t, err := dm.repo.FindDuplicateDownloadTask(fileName, downloadURL)
+	return err == nil && t != nil
+}
+
 // CancelTask 取消并删除下载任务
 func (dm *DownloadManager) CancelTask(taskID string) {
 	dm.PauseTask(taskID)
-	dm.repo.DeleteDownloadTask(taskID)
+	_ = dm.repo.DeleteDownloadTask(taskID)
 	logger.Info("下载任务已移除", zap.String("taskId", taskID))
+}
+
+// SoftDeleteTask 暂停并将任务移入回收站
+func (dm *DownloadManager) SoftDeleteTask(taskID string) error {
+	dm.PauseTask(taskID)
+	return dm.repo.SoftDeleteDownloadTask(taskID)
+}
+
+// RestoreTask 从回收站恢复任务
+func (dm *DownloadManager) RestoreTask(taskID string) error {
+	return dm.repo.RestoreDownloadTask(taskID)
+}
+
+// PermanentDeleteTask 永久删除任务（可选删除本地文件）
+func (dm *DownloadManager) PermanentDeleteTask(taskID string, deleteLocalFile bool) error {
+	dm.PauseTask(taskID)
+	if deleteLocalFile {
+		if t, err := dm.repo.GetDownloadTaskByID(taskID); err == nil && t != nil && t.SavePath != "" {
+			cfg := config.GetConfig()
+			cleanBase := filepath.Clean(cfg.DownloadDir)
+			cleanTarget := filepath.Clean(t.SavePath)
+			if rel, rErr := filepath.Rel(cleanBase, cleanTarget); rErr == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+				_ = os.Remove(cleanTarget)
+				_ = os.Remove(cleanTarget + ".tmp")
+				RemoveChunkState(cleanTarget + ".tmp")
+			}
+		}
+	}
+	return dm.repo.PermanentDeleteDownloadTask(taskID)
 }
 
 func (dm *DownloadManager) workerLoop() {
@@ -216,8 +355,8 @@ func (dm *DownloadManager) executeTask(taskID string) {
 	runner := NewTaskRunner(task, dm.repo, dm.docCrawler, downloadDir, func(event ProgressEvent) {
 		dm.broadcast(event)
 	})
-
 	dm.mu.Lock()
+	runner.SetRuntimeExtras(dm.authProvider, dm.rateLimiter, dm.cpuMonitor, dm.onExtractComplete)
 	delete(dm.queuedSet, taskID)
 	dm.runners[taskID] = runner
 	dm.mu.Unlock()
@@ -236,6 +375,9 @@ func (dm *DownloadManager) StopAll() {
 	dm.stopOnce.Do(func() {
 		close(dm.stopChan)
 	})
+	if dm.cpuMonitor != nil {
+		dm.cpuMonitor.Stop()
+	}
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 	for tid, runner := range dm.runners {
