@@ -52,6 +52,7 @@ func InitDB(dbPath string) (*gorm.DB, error) {
 		&LocalLibrary{},
 		&Certificate{},
 		&FavoriteDoc{},
+		&OfflineQueueItem{},
 		&Setting{},
 	)
 	if err != nil {

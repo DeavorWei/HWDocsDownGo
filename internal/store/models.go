@@ -205,6 +205,19 @@ type FavoriteDoc struct {
 	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
+// OfflineQueueItem 云端离线下载队列本地暂存条目（对齐 ICSLite 离线队列拉取→审阅选择→入队/删除流程）
+type OfflineQueueItem struct {
+	ID          string    `gorm:"primaryKey;column:id" json:"id"`
+	FileName    string    `gorm:"column:file_name" json:"fileName"`
+	DownloadURL string    `gorm:"column:download_url;index" json:"downloadUrl"`
+	TaskType    string    `gorm:"column:task_type" json:"taskType"`
+	OfferingDir string    `gorm:"column:offering_dir" json:"offeringDir"`
+	Repeated    bool      `gorm:"column:repeated;default:false" json:"repeated"`
+	Status      string    `gorm:"column:status;default:'staged';index" json:"status"` // staged
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
 // Setting 系统配置表
 type Setting struct {
 	Key       string    `gorm:"primaryKey;column:key" json:"key"`

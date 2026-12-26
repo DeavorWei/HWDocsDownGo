@@ -180,7 +180,7 @@ func isAbsoluteOfferingDir(s string) bool {
 }
 
 // SanitizeOfferingDir 清洗浏览器传入的相对子目录，彻底防路径穿越。
-// 非法文件名字符直接剥离，空格替换为 _，任何 .. 段直接拒绝。
+// 先剥离非法文件名字符并替换空白，再拦截任何 . / .. / 全点号 / Windows 尾随点空格穿越段。
 func SanitizeOfferingDir(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -193,14 +193,14 @@ func SanitizeOfferingDir(raw string) (string, error) {
 	parts := strings.Split(norm, "/")
 	var safe []string
 	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" || p == "." {
+		origTrim := strings.TrimSpace(p)
+		if origTrim == "" {
 			continue
 		}
-		if p == ".." {
+		if origTrim == ".." || strings.TrimRight(origTrim, " .") == ".." {
 			return "", fmt.Errorf("检测到非法路径穿越段: %s", raw)
 		}
-		p = strings.Map(func(r rune) rune {
+		cleaned := strings.Map(func(r rune) rune {
 			switch r {
 			case ' ', '\t':
 				return '_'
@@ -209,8 +209,19 @@ func SanitizeOfferingDir(raw string) (string, error) {
 			default:
 				return r
 			}
-		}, p)
-		safe = append(safe, p)
+		}, origTrim)
+		cleaned = strings.TrimRight(cleaned, " .")
+		if cleaned == "" {
+			// 若原始段为单点 "." 忽略；若含多个点（如 "..*" 或 "..."）视为非法穿越段拒绝
+			if origTrim == "." {
+				continue
+			}
+			return "", fmt.Errorf("检测到非法路径段: %s", raw)
+		}
+		if cleaned == "." || cleaned == ".." || strings.Trim(cleaned, ".") == "" {
+			return "", fmt.Errorf("检测到非法路径穿越段: %s", raw)
+		}
+		safe = append(safe, cleaned)
 	}
 	return filepath.Join(safe...), nil
 }

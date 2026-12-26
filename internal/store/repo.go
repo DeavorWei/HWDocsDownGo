@@ -1031,6 +1031,52 @@ func (r *Repository) GetAllFavorites() ([]FavoriteDoc, error) {
 	return list, err
 }
 
+// SaveOfflineQueueItems 批量保存或更新云端离线下载队列暂存条目
+func (r *Repository) SaveOfflineQueueItems(items []OfflineQueueItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	return r.db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"file_name", "download_url", "task_type", "offering_dir",
+			"repeated", "status", "updated_at",
+		}),
+	}).CreateInBatches(&items, 100).Error
+}
+
+// ListOfflineQueueItems 获取全部本地暂存的云端离线下载条目
+func (r *Repository) ListOfflineQueueItems() ([]OfflineQueueItem, error) {
+	var list []OfflineQueueItem
+	err := r.db.Order("updated_at DESC, created_at DESC").Find(&list).Error
+	return list, err
+}
+
+// GetOfflineQueueItemsByIDs 按 ID 列表获取暂存的云端离线下载条目
+func (r *Repository) GetOfflineQueueItemsByIDs(ids []string) ([]OfflineQueueItem, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var list []OfflineQueueItem
+	err := r.db.Where("id IN ?", ids).Find(&list).Error
+	return list, err
+}
+
+// DeleteOfflineQueueItems 按 ID 列表删除暂存条目
+func (r *Repository) DeleteOfflineQueueItems(ids []string) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	res := r.db.Where("id IN ?", ids).Delete(&OfflineQueueItem{})
+	return res.RowsAffected, res.Error
+}
+
+// ClearOfflineQueueItems 清空全部本地暂存的云端离线下载条目
+func (r *Repository) ClearOfflineQueueItems() (int64, error) {
+	res := r.db.Where("1 = 1").Delete(&OfflineQueueItem{})
+	return res.RowsAffected, res.Error
+}
+
 // UpdateLocalLibraryUpgradeStatus 更新本地文档库升级与下线检测状态（全字段兼容接口）
 func (r *Repository) UpdateLocalLibraryUpgradeStatus(id string, hasUpgrade bool, latestVer, latestURL string, isOffline bool) error {
 	return r.db.Model(&LocalLibrary{}).Where("id = ?", id).Updates(map[string]interface{}{

@@ -902,9 +902,10 @@
                   <button
                     type="button"
                     @click="pullOfflineQueue"
-                    class="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-md font-medium transition cursor-pointer"
+                    :disabled="offlineQueueLoading"
+                    class="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 border border-indigo-200 rounded-md font-medium transition cursor-pointer"
                   >
-                    <i class="fa-solid fa-cloud-arrow-down mr-1"></i>拉取离线队列
+                    <i class="fa-solid mr-1" :class="offlineQueueLoading ? 'fa-spinner animate-spin' : 'fa-cloud-arrow-down'"></i>拉取离线队列<span v-if="offlineQueueItems.length > 0" class="ml-1 px-1.5 py-0.2 bg-indigo-600 text-white rounded-full text-[10px]">{{ offlineQueueItems.length }}</span>
                   </button>
                   <button
                     type="button"
@@ -935,6 +936,78 @@
                   >
                     <i class="fa-regular fa-folder-open"></i>
                   </button>
+                </div>
+              </div>
+
+              <!-- 云端离线队列本地暂存区（先审阅勾选再入队或删除，对齐 ICSLite 离线队列流程） -->
+              <div
+                v-if="offlineQueueItems.length > 0"
+                class="bg-indigo-50/60 border border-indigo-200 rounded-xl p-4 space-y-3"
+              >
+                <div class="flex items-center justify-between flex-wrap gap-2">
+                  <div class="flex items-center gap-2 text-xs">
+                    <i class="fa-solid fa-cloud-arrow-down text-indigo-600"></i>
+                    <span class="font-bold text-indigo-900">云端离线队列暂存 ({{ offlineQueueItems.length }} 项待确认)</span>
+                    <span class="text-indigo-600">勾选需要下载的条目批量入队，或移除不需要的暂存项</span>
+                  </div>
+                  <div class="flex items-center gap-2 text-xs">
+                    <label class="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        :checked="isAllOfflineQueueSelected"
+                        @change="toggleOfflineQueueSelectAll"
+                        class="rounded"
+                      />
+                      <span>全选 ({{ selectedOfflineQueueIDs.length }}/{{ offlineQueueItems.length }})</span>
+                    </label>
+                    <button
+                      type="button"
+                      @click="enqueueSelectedOfflineQueue"
+                      :disabled="offlineQueueLoading || selectedOfflineQueueIDs.length === 0"
+                      class="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-md font-medium cursor-pointer"
+                    >
+                      <i class="fa-solid fa-download mr-1"></i>入队选中 ({{ selectedOfflineQueueIDs.length }})
+                    </button>
+                    <button
+                      type="button"
+                      @click="deleteSelectedOfflineQueue"
+                      :disabled="offlineQueueLoading || selectedOfflineQueueIDs.length === 0"
+                      class="px-2.5 py-1 bg-white hover:bg-rose-50 disabled:opacity-40 text-rose-600 border border-rose-200 rounded-md font-medium cursor-pointer"
+                    >
+                      删除选中
+                    </button>
+                    <button
+                      type="button"
+                      @click="clearOfflineQueueStaging"
+                      :disabled="offlineQueueLoading"
+                      class="px-2.5 py-1 bg-white hover:bg-slate-100 disabled:opacity-40 text-slate-600 border border-slate-200 rounded-md cursor-pointer"
+                    >
+                      清空暂存
+                    </button>
+                  </div>
+                </div>
+                <div class="max-h-56 overflow-auto bg-white border border-indigo-100 rounded-lg divide-y divide-slate-100 text-xs">
+                  <label
+                    v-for="oq in offlineQueueItems"
+                    :key="oq.id"
+                    class="flex items-center gap-3 px-3 py-2 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      :value="oq.id"
+                      v-model="selectedOfflineQueueIDs"
+                      :disabled="offlineQueueLoading"
+                      class="rounded shrink-0"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <span class="font-medium text-slate-800 truncate">{{ oq.fileName || oq.id }}</span>
+                        <span v-if="isOfflineItemRepeated(oq)" class="px-1.5 py-0.5 bg-amber-100 text-amber-700 rounded text-[10px] shrink-0">队列已有重复</span>
+                        <span v-if="oq.offeringDir" class="px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded text-[10px] font-mono shrink-0">{{ oq.offeringDir }}</span>
+                      </div>
+                      <div class="text-[11px] text-slate-400 truncate font-mono">{{ oq.downloadUrl }}</div>
+                    </div>
+                  </label>
                 </div>
               </div>
 
@@ -1369,13 +1442,144 @@
               <div class="text-[11px] text-slate-400">
                 提示：向 HOUP 签发客户端证书需先在【系统设置】中通过华为账号登录或粘贴已登录的 support.huawei.com Cookie（RSA-4096 密钥生成约需 1~3 秒）。
               </div>
-              <div class="flex gap-2">
-                <input v-model="houpKeyword" @keyup.enter="searchHOUPSuggest" placeholder="输入产品/软件关键词联想（如 CloudEngine / NetEngine）" class="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg" />
-                <button @click="searchHOUPSuggest" class="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-sm rounded-lg cursor-pointer">搜索</button>
+
+              <!-- HOUP FindSoftware 完整级联检索：域选择 -> 产品线 -> 产品 -> 版本 -> 软件文件列表 -->
+              <div class="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div class="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
+                  <select
+                    v-model="houpDomain"
+                    @change="onHOUPDomainChange"
+                    class="px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="2">企业网 (domain=2)</option>
+                    <option value="1">运营商 (domain=1)</option>
+                  </select>
+                  <select
+                    v-model="houpSelectedLineId"
+                    @change="onHOUPProductLineChange"
+                    class="px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="">选择产品线 ({{ houpProductLines.length }})</option>
+                    <option v-for="pl in houpProductLines" :key="pl.id" :value="pl.id">{{ pl.name }}</option>
+                  </select>
+                  <select
+                    v-model="houpSelectedProductId"
+                    @change="onHOUPProductChange"
+                    :disabled="!houpSelectedLineId && houpProducts.length === 0"
+                    class="px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
+                  >
+                    <option value="">选择产品 ({{ houpProducts.length }})</option>
+                    <option v-for="p in houpProducts" :key="p.id" :value="p.id">{{ p.name }}</option>
+                  </select>
+                  <select
+                    v-model="houpSelectedVersionId"
+                    :disabled="houpVersions.length === 0"
+                    class="px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
+                  >
+                    <option value="">选择版本 ({{ houpVersions.length }})</option>
+                    <option v-for="v in houpVersions" :key="v.id" :value="v.id">{{ v.name }}</option>
+                  </select>
+                  <div class="flex gap-1.5">
+                    <button
+                      type="button"
+                      @click="loadHOUPProductLines"
+                      :disabled="houpLoading"
+                      class="px-2.5 py-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded-lg cursor-pointer shrink-0"
+                      title="加载产品线列表"
+                    >
+                      <i class="fa-solid fa-arrows-rotate" :class="houpLoading ? 'animate-spin' : ''"></i>
+                    </button>
+                    <button
+                      type="button"
+                      @click="searchHOUPFiles"
+                      :disabled="houpLoading || !houpSelectedProductId"
+                      class="flex-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium rounded-lg cursor-pointer"
+                    >
+                      查询软件文件
+                    </button>
+                  </div>
+                </div>
+
+                <div class="flex gap-2">
+                  <input
+                    v-model="houpKeyword"
+                    @keyup.enter="searchHOUPSuggest"
+                    placeholder="或输入产品/软件关键词联想（如 CloudEngine / NetEngine）"
+                    class="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  />
+                  <button
+                    type="button"
+                    @click="searchHOUPSuggest"
+                    :disabled="houpLoading"
+                    class="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-sm rounded-lg cursor-pointer"
+                  >
+                    关键词联想
+                  </button>
+                </div>
+
+                <!-- 独立展示关键词联想候选，不覆盖已检索的软件文件列表 -->
+                <div v-if="houpSuggests.length > 0" class="flex flex-wrap gap-1.5 pt-1 text-xs">
+                  <span class="text-slate-500 py-1">联想候选：</span>
+                  <button
+                    v-for="(sg, sIdx) in houpSuggests"
+                    :key="sIdx"
+                    type="button"
+                    @click="selectHOUPSuggestItem(sg)"
+                    class="px-2.5 py-1 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-full cursor-pointer"
+                  >
+                    {{ sg.name }}
+                  </button>
+                </div>
               </div>
-              <pre v-if="houpResult" class="text-xs bg-slate-900 text-slate-100 p-4 rounded-lg overflow-auto max-h-96">{{ houpResult }}</pre>
-              <div v-else class="text-xs text-slate-400 bg-slate-50 p-6 rounded-lg text-center">
-                可在此签发/续期 HOUP RSA-4096 mTLS 客户端证书并检索软件列表。
+
+              <!-- 结构化软件包列表与一键下载 -->
+              <div v-if="houpFiles.length > 0" class="border border-slate-200 rounded-xl overflow-hidden">
+                <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                  <span class="font-bold text-slate-700">检索到 {{ houpFiles.length }} 个软件包/文件</span>
+                  <button
+                    type="button"
+                    @click="houpShowRawJSON = !houpShowRawJSON"
+                    class="text-indigo-600 hover:underline cursor-pointer"
+                  >
+                    {{ houpShowRawJSON ? '隐藏原始 JSON' : '查看原始 JSON' }}
+                  </button>
+                </div>
+                <div class="overflow-x-auto max-h-96">
+                  <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-50 text-slate-500 border-b border-slate-200 sticky top-0">
+                      <tr>
+                        <th class="px-4 py-2">软件/文件名</th>
+                        <th class="px-3 py-2">版本</th>
+                        <th class="px-3 py-2">大小</th>
+                        <th class="px-3 py-2 text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      <tr v-for="(sf, idx) in houpFiles" :key="idx" class="hover:bg-slate-50">
+                        <td class="px-4 py-2.5 font-medium text-slate-800 max-w-md truncate" :title="sf.fileName">{{ sf.fileName }}</td>
+                        <td class="px-3 py-2.5 text-slate-600 font-mono">{{ sf.version || '-' }}</td>
+                        <td class="px-3 py-2.5 text-slate-500">{{ sf.size || '-' }}</td>
+                        <td class="px-3 py-2.5 text-right">
+                          <button
+                            v-if="sf.downloadUrl"
+                            type="button"
+                            @click="downloadHOUPFile(sf)"
+                            :disabled="houpDownloading"
+                            class="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded cursor-pointer"
+                          >
+                            <i class="fa-solid fa-download mr-1"></i>下载
+                          </button>
+                          <span v-else class="text-slate-400">无直链</span>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <pre v-if="houpResult && (houpFiles.length === 0 || houpShowRawJSON)" class="text-xs bg-slate-900 text-slate-100 p-4 rounded-lg overflow-auto max-h-96">{{ houpResult }}</pre>
+              <div v-else-if="houpFiles.length === 0" class="text-xs text-slate-400 bg-slate-50 p-6 rounded-lg text-center">
+                可在此签发/续期 HOUP RSA-4096 mTLS 客户端证书，并按“域 → 产品线 → 产品 → 版本”或关键词联想检索并一键下载软件包。
               </div>
             </div>
           </div>
@@ -1392,7 +1596,7 @@
                   <option value="">可选：选择另一版本用于 TOC 对比</option>
                   <option v-for="lib in localLibraries" :key="lib.id" :value="lib.id">{{ lib.fileName }} ({{ lib.productVersion }})</option>
                 </select>
-                <button @click="runTOCDiff" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg cursor-pointer">目录对比</button>
+                <button @click="runTOCDiff" :disabled="readerDiffLoading" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg cursor-pointer">{{ readerDiffLoading ? '对比中...' : '目录对比' }}</button>
               </div>
               <div v-if="readerDiff" class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                 <div class="p-3 bg-emerald-50 border border-emerald-200 rounded-lg max-h-48 overflow-auto">
@@ -2148,25 +2352,37 @@
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-2 text-xs">
-                <button @click="startUniportalLogin" class="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg font-medium cursor-pointer">
+                <button @click="startUniportalLogin" :disabled="authBusy" class="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg font-medium cursor-pointer">
                   <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>打开官方登录窗口
                 </button>
-                <button v-if="authStatus.loggedIn" @click="logoutUniportal" class="px-3.5 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-medium cursor-pointer">
+                <button v-if="authStatus.loggedIn" @click="logoutUniportal" :disabled="authBusy" class="px-3.5 py-1.5 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-700 rounded-lg font-medium cursor-pointer">
                   退出登录
                 </button>
+                <a
+                  v-if="authLoginURL"
+                  :href="authLoginURL"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg font-medium"
+                >
+                  手动打开登录链接
+                </a>
                 <span class="text-slate-400 font-mono">DeviceID: {{ authStatus.deviceId || '-' }}</span>
               </div>
               <div class="flex items-center gap-2">
                 <input
                   v-model="manualMToken"
                   type="password"
-                  placeholder="可选：粘贴官方登录后获得的 mtoken 交换 25 分钟自动续期 SSO Token"
+                  placeholder="粘贴官方登录后获得的 mtoken 或 intoProgram Base64 回调载荷，交换自动续期 SSO Token"
                   class="flex-1 px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500"
                 />
-                <button @click="submitManualMToken" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs cursor-pointer">
+                <button @click="submitManualMToken" :disabled="authBusy" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white rounded-lg text-xs cursor-pointer">
                   交换 Token
                 </button>
               </div>
+              <p class="text-[11px] text-slate-400">
+                支持直接粘贴原始 mtoken，或完整粘贴官方回调页中的 Base64 编码 intoProgram JSON 载荷（自动解码提取并绑定一次性 Nonce）。
+              </p>
             </div>
 
             <!-- Phase 2: 浏览器下载接管与下载引擎策略 -->
@@ -2244,8 +2460,11 @@
                 <input v-model="proxyForm.password" type="password" placeholder="密码（DPAPI 加密保存）" class="px-3 py-1.5 border border-slate-300 rounded-lg" />
               </div>
               <div class="flex items-center gap-2 text-xs">
-                <button @click="saveProxyConfig" class="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg cursor-pointer">保存代理配置</button>
-                <button @click="testProxyConfig" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg cursor-pointer">测试连通性</button>
+                <button @click="saveProxyConfig" :disabled="proxySaving" class="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white rounded-lg cursor-pointer">{{ proxySaving ? '保存中...' : '保存代理配置' }}</button>
+                <button @click="testProxyConfig" :disabled="proxyTesting" class="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-700 rounded-lg cursor-pointer">
+                  <i v-if="proxyTesting" class="fa-solid fa-spinner animate-spin mr-1"></i>{{ proxyTesting ? '测试中...' : '测试连通性（当前表单）' }}
+                </button>
+                <span class="text-[11px] text-slate-400">支持未保存前直接测试当前草稿代理，无需覆盖已有配置</span>
               </div>
             </div>
 
@@ -2814,8 +3033,25 @@
           // ---------------- Phase 2: 认证、浏览器接管、回收站、导出 ----------------
           const authStatus = ref({ loggedIn: false, userName: "", deviceId: "" });
           const manualMToken = ref("");
+          const authLoginNonce = ref("");
+          const authLoginURL = ref("");
+          const authBusy = ref(false);
           const browserDLStatus = ref({ protocol: { supported: false, registered: false }, compatRunning: false });
           const trashedTasks = ref([]);
+          const offlineQueueItems = ref([]);
+          const selectedOfflineQueueIDs = ref([]);
+          const offlineQueueLoading = ref(false);
+          let offlineQueueReqSeq = 0;
+          const isAllOfflineQueueSelected = computed(
+            () => offlineQueueItems.value.length > 0 && selectedOfflineQueueIDs.value.length === offlineQueueItems.value.length,
+          );
+          const isOfflineItemRepeated = (oq) => {
+            if (!oq) return false;
+            const liveDup = (downloadTasks.value || []).some(
+              (t) => (oq.downloadUrl && t.downloadUrl === oq.downloadUrl) || (oq.fileName && t.fileName === oq.fileName),
+            );
+            return liveDup || !!oq.repeated;
+          };
 
           const loadAuthStatus = async () => {
             try {
@@ -2824,37 +3060,82 @@
             } catch (e) {}
           };
           const startUniportalLogin = async () => {
-            const res = await fetch("/api/auth/login/start", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ lang: "zh", openWindow: true }),
-            }).then((r) => r.json());
-            if (res.code === 0) showToast("已打开官方华为账号登录窗口");
-            else showToast(res.message || "打开登录窗口失败", "error");
+            if (authBusy.value) return;
+            authBusy.value = true;
+            authLoginNonce.value = "";
+            authLoginURL.value = "";
+            try {
+              const res = await fetch("/api/auth/login/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ lang: "zh", openWindow: true }),
+              }).then((r) => r.json());
+              if (res.code === 0 && res.data) {
+                authLoginNonce.value = res.data.nonce || "";
+                authLoginURL.value = res.data.loginUrl || "";
+                if (res.data.opened) {
+                  showToast("已打开官方华为账号登录窗口");
+                } else {
+                  showToast("未能自动拉起系统浏览器，请点击【手动打开登录链接】", "info");
+                }
+              } else {
+                showToast(res.message || "打开登录窗口失败", "error");
+              }
+            } catch (e) {
+              showToast("启动官方登录异常: " + e.message, "error");
+            } finally {
+              authBusy.value = false;
+            }
           };
           const submitManualMToken = async () => {
+            if (authBusy.value) return;
             if (!manualMToken.value.trim()) {
-              showToast("请输入 mtoken", "error");
+              showToast("请输入 mtoken 或 intoProgram Base64 回调载荷", "error");
               return;
             }
-            const res = await fetch("/api/auth/mtoken-callback", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ mtoken: manualMToken.value.trim() }),
-            }).then((r) => r.json());
-            if (res.code === 0) {
-              authStatus.value = res.data;
-              manualMToken.value = "";
-              showToast("OAuth2 登录成功，凭据已使用 DPAPI 加密保存");
-            } else {
-              showToast(res.message || "登录失败", "error");
+            authBusy.value = true;
+            try {
+              const payload = { mtoken: manualMToken.value.trim() };
+              if (authLoginNonce.value) payload.nonce = authLoginNonce.value;
+              const res = await fetch("/api/auth/mtoken-callback", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+              }).then((r) => r.json());
+              // Nonce 在服务端仅一次有效，无论成功或失败均清空以避免重试命中 403
+              authLoginNonce.value = "";
+              if (res.code === 0) {
+                authStatus.value = res.data;
+                manualMToken.value = "";
+                authLoginURL.value = "";
+                showToast("OAuth2 登录成功，凭据已使用 DPAPI 加密保存");
+              } else {
+                showToast(res.message || "登录失败", "error");
+              }
+            } catch (e) {
+              authLoginNonce.value = "";
+              showToast("交换 SSO Token 请求异常: " + e.message, "error");
+            } finally {
+              authBusy.value = false;
             }
           };
           const logoutUniportal = async () => {
-            const res = await fetch("/api/auth/logout", { method: "POST" }).then((r) => r.json());
-            if (res.code === 0) {
-              authStatus.value = res.data;
-              showToast("已退出华为账号登录");
+            if (authBusy.value) return;
+            authBusy.value = true;
+            try {
+              const res = await fetch("/api/auth/logout", { method: "POST" }).then((r) => r.json());
+              if (res.code === 0) {
+                authStatus.value = res.data;
+                authLoginNonce.value = "";
+                authLoginURL.value = "";
+                showToast("已退出华为账号登录");
+              } else {
+                showToast(res.message || "退出登录失败", "error");
+              }
+            } catch (e) {
+              showToast("退出登录请求异常: " + e.message, "error");
+            } finally {
+              authBusy.value = false;
             }
           };
           const loadBrowserDLStatus = async () => {
@@ -2873,13 +3154,124 @@
             if (res.code === 0) { showToast("已注销协议"); loadBrowserDLStatus(); }
             else showToast(res.message || "注销失败", "error");
           };
+          const loadOfflineQueueItems = async () => {
+            const seq = ++offlineQueueReqSeq;
+            try {
+              const res = await fetch("/api/browser-dl/offline-queue/items").then((r) => r.json());
+              if (seq !== offlineQueueReqSeq) return;
+              if (res.code === 0 && Array.isArray(res.data)) {
+                offlineQueueItems.value = res.data;
+                const validSet = new Set(res.data.map((x) => x.id));
+                selectedOfflineQueueIDs.value = selectedOfflineQueueIDs.value.filter((id) => validSet.has(id));
+              }
+            } catch (e) {}
+          };
           const pullOfflineQueue = async () => {
-            const res = await fetch("/api/browser-dl/offline-queue/pull", { method: "POST" }).then((r) => r.json());
-            if (res.code === 0 && res.data) {
-              showToast(`云端离线队列共 ${res.data.total} 项，已入队 ${res.data.added} 项`);
-              loadTasks();
+            if (offlineQueueLoading.value) return;
+            offlineQueueLoading.value = true;
+            const seq = ++offlineQueueReqSeq;
+            try {
+              const res = await fetch("/api/browser-dl/offline-queue/pull", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ autoEnqueue: false }),
+              }).then((r) => r.json());
+              if (seq !== offlineQueueReqSeq) return;
+              if (res.code === 0 && res.data) {
+                offlineQueueItems.value = Array.isArray(res.data.items) ? res.data.items : [];
+                selectedOfflineQueueIDs.value = offlineQueueItems.value.filter((x) => !isOfflineItemRepeated(x)).map((x) => x.id);
+                if (res.data.total === 0) {
+                  showToast("云端离线队列当前为空");
+                } else {
+                  showToast(`云端拉取 ${res.data.total} 项，已暂存 ${res.data.staged} 项（跳过 ${res.data.skipped} 项），请勾选确认入队`);
+                }
+              } else {
+                showToast(res.message || "拉取离线队列失败（请先登录华为账号）", "error");
+              }
+            } catch (e) {
+              showToast("拉取离线队列异常: " + e.message, "error");
+            } finally {
+              offlineQueueLoading.value = false;
+            }
+          };
+          const toggleOfflineQueueSelectAll = () => {
+            if (isAllOfflineQueueSelected.value) {
+              selectedOfflineQueueIDs.value = [];
             } else {
-              showToast(res.message || "拉取离线队列失败（请先登录华为账号）", "error");
+              selectedOfflineQueueIDs.value = offlineQueueItems.value.map((x) => x.id);
+            }
+          };
+          const enqueueSelectedOfflineQueue = async () => {
+            if (offlineQueueLoading.value || selectedOfflineQueueIDs.value.length === 0) return;
+            offlineQueueLoading.value = true;
+            const seq = ++offlineQueueReqSeq;
+            try {
+              const res = await fetch("/api/browser-dl/offline-queue/enqueue", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ids: selectedOfflineQueueIDs.value }),
+              }).then((r) => r.json());
+              if (seq !== offlineQueueReqSeq) return;
+              if (res.code === 0 && res.data) {
+                offlineQueueItems.value = Array.isArray(res.data.remaining) ? res.data.remaining : [];
+                selectedOfflineQueueIDs.value = [];
+                showToast(`已将 ${res.data.added} 项离线任务加入下载队列`);
+                loadTasks();
+              } else {
+                showToast(res.message || "入队失败", "error");
+              }
+            } catch (e) {
+              showToast("批量入队离线任务异常: " + e.message, "error");
+            } finally {
+              offlineQueueLoading.value = false;
+            }
+          };
+          const deleteSelectedOfflineQueue = async () => {
+            if (offlineQueueLoading.value || selectedOfflineQueueIDs.value.length === 0) return;
+            offlineQueueLoading.value = true;
+            const seq = ++offlineQueueReqSeq;
+            try {
+              const res = await fetch("/api/browser-dl/offline-queue/delete", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ids: selectedOfflineQueueIDs.value }),
+              }).then((r) => r.json());
+              if (seq !== offlineQueueReqSeq) return;
+              if (res.code === 0 && res.data) {
+                offlineQueueItems.value = Array.isArray(res.data.remaining) ? res.data.remaining : [];
+                selectedOfflineQueueIDs.value = [];
+                showToast(`已删除 ${res.data.deleted} 项暂存条目`);
+              } else {
+                showToast(res.message || "删除失败", "error");
+              }
+            } catch (e) {
+              showToast("删除暂存条目异常: " + e.message, "error");
+            } finally {
+              offlineQueueLoading.value = false;
+            }
+          };
+          const clearOfflineQueueStaging = async () => {
+            if (offlineQueueLoading.value) return;
+            offlineQueueLoading.value = true;
+            const seq = ++offlineQueueReqSeq;
+            try {
+              const res = await fetch("/api/browser-dl/offline-queue/delete", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ clearAll: true }),
+              }).then((r) => r.json());
+              if (seq !== offlineQueueReqSeq) return;
+              if (res.code === 0) {
+                offlineQueueItems.value = [];
+                selectedOfflineQueueIDs.value = [];
+                showToast("已清空本地离线队列暂存");
+              } else {
+                showToast(res.message || "清空暂存失败", "error");
+              }
+            } catch (e) {
+              showToast("清空暂存异常: " + e.message, "error");
+            } finally {
+              offlineQueueLoading.value = false;
             }
           };
           const exportTasksCSV = () => {
@@ -2924,11 +3316,31 @@
 
           // ---------------- Phase 3: 代理、HOUP、收藏、定时任务、离线阅读 ----------------
           const proxyForm = ref({ mode: "system", url: "", user: "", password: "", hasPassword: false });
+          const proxySaving = ref(false);
+          const proxyTesting = ref(false);
           const houpCertStatus = ref({ hasCert: false, needsRenew: false });
           const houpCertLoading = ref(false);
           const houpCertError = ref("");
+          const houpDomain = ref("2");
+          const houpProductLines = ref([]);
+          const houpProducts = ref([]);
+          const houpVersions = ref([]);
+          const houpSelectedLineId = ref("");
+          const houpSelectedProductId = ref("");
+          const houpSelectedVersionId = ref("");
+          const houpFiles = ref([]);
+          const houpSuggests = ref([]);
+          const houpLoadingCount = ref(0);
+          const houpLoading = computed(() => houpLoadingCount.value > 0);
+          const houpDownloading = ref(false);
+          const houpShowRawJSON = ref(false);
           const houpKeyword = ref("");
           const houpResult = ref("");
+          let houpLineSeq = 0;
+          let houpProdSeq = 0;
+          let houpVerSeq = 0;
+          let houpFileSeq = 0;
+          let houpSuggestSeq = 0;
           const systemLogs = ref([]);
           const systemLogLevelFilter = ref("ALL");
           const filteredSystemLogs = computed(() => {
@@ -2942,6 +3354,8 @@
           const readerTOCFlat = ref([]);
           const readerAssetURL = ref("");
           const readerDiff = ref(null);
+          const readerDiffLoading = ref(false);
+          let readerTOCSeq = 0;
 
           const loadProxyConfig = async () => {
             try {
@@ -2950,18 +3364,43 @@
             } catch (e) {}
           };
           const saveProxyConfig = async () => {
-            const res = await fetch("/api/system/proxy", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ ...proxyForm.value, keepExistingPass: !proxyForm.value.password }),
-            }).then((r) => r.json());
-            if (res.code === 0) { proxyForm.value = { ...res.data, password: "" }; showToast("代理配置已保存"); }
-            else showToast(res.message || "保存代理失败", "error");
+            if (proxySaving.value) return;
+            proxySaving.value = true;
+            try {
+              const res = await fetch("/api/system/proxy", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ...proxyForm.value, keepExistingPass: !proxyForm.value.password }),
+              }).then((r) => r.json());
+              if (res.code === 0) { proxyForm.value = { ...res.data, password: "" }; showToast("代理配置已保存"); }
+              else showToast(res.message || "保存代理失败", "error");
+            } catch (e) {
+              showToast("保存代理请求异常: " + e.message, "error");
+            } finally {
+              proxySaving.value = false;
+            }
           };
           const testProxyConfig = async () => {
-            const res = await fetch("/api/system/proxy/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }).then((r) => r.json());
-            if (res.code === 0) showToast(`代理连通成功: HTTP ${res.data.statusCode} (${res.data.latencyMs}ms)`);
-            else showToast("代理测试失败: " + (res.message || ""), "error");
+            proxyTesting.value = true;
+            try {
+              const res = await fetch("/api/system/proxy/test", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  mode: proxyForm.value.mode,
+                  url: proxyForm.value.url,
+                  user: proxyForm.value.user,
+                  password: proxyForm.value.password,
+                  keepExistingPass: !proxyForm.value.password,
+                }),
+              }).then((r) => r.json());
+              if (res.code === 0) showToast(`代理连通成功: HTTP ${res.data.statusCode} (${res.data.latencyMs}ms)`);
+              else showToast("代理测试失败: " + (res.message || ""), "error");
+            } catch (e) {
+              showToast("代理测试请求异常: " + e.message, "error");
+            } finally {
+              proxyTesting.value = false;
+            }
           };
           const loadHOUPCertStatus = async () => {
             try {
@@ -3007,10 +3446,251 @@
               houpCertLoading.value = false;
             }
           };
+          const extractHOUPArray = (raw) => {
+            if (Array.isArray(raw)) return raw;
+            if (!raw || typeof raw !== "object") return [];
+            for (const key of ["list", "rows", "data", "result", "records", "items", "softwareList", "fileList", "productLines", "products", "versions"]) {
+              if (Array.isArray(raw[key])) return raw[key];
+            }
+            return [];
+          };
+          const normalizeHOUPOptions = (arr, idKeys, nameKeys) => {
+            return arr
+              .map((item) => {
+                if (typeof item === "string") return { id: item, name: item };
+                if (!item || typeof item !== "object") return null;
+                let id = "";
+                let name = "";
+                for (const k of idKeys) { if (item[k] !== undefined && item[k] !== null && String(item[k]).trim() !== "") { id = String(item[k]).trim(); break; } }
+                for (const k of nameKeys) { if (item[k] !== undefined && item[k] !== null && String(item[k]).trim() !== "") { name = String(item[k]).trim(); break; } }
+                if (!id) id = name;
+                if (!name) name = id;
+                return id ? { id, name, raw: item } : null;
+              })
+              .filter(Boolean);
+          };
+          const normalizeHOUPFileRows = (raw) => {
+            const arr = extractHOUPArray(raw);
+            return arr
+              .map((it) => {
+                if (!it || typeof it !== "object") return null;
+                const fileName = it.fileName || it.softwareName || it.name || it.docName || it.title || "";
+                const downloadUrl = it.downloadUrl || it.url || it.docDownloadUrl || it.fileUrl || "";
+                const version = it.versionName || it.productVersion || it.version || "";
+                const size = it.fileSize || it.size || it.packageSize || "";
+                if (!fileName && !downloadUrl) return null;
+                return { fileName: String(fileName || downloadUrl), downloadUrl: String(downloadUrl), version: String(version), size: String(size), raw: it };
+              })
+              .filter(Boolean);
+          };
+          const loadHOUPProductLines = async () => {
+            const seq = ++houpLineSeq;
+            const targetDomain = houpDomain.value;
+            houpLoadingCount.value++;
+            try {
+              const res = await fetch(`/api/houp/productlines?domain=${encodeURIComponent(targetDomain)}`).then((r) => r.json());
+              if (seq !== houpLineSeq || houpDomain.value !== targetDomain) return;
+              if (res.code === 0) {
+                houpProductLines.value = normalizeHOUPOptions(
+                  extractHOUPArray(res.data),
+                  ["productLineId", "pbiId", "id", "code"],
+                  ["productLineName", "name", "zhName", "enName", "title"],
+                );
+                houpResult.value = JSON.stringify(res.data, null, 2);
+              } else {
+                showToast(res.message || "加载 HOUP 产品线失败", "error");
+              }
+            } catch (e) {
+              if (seq === houpLineSeq) showToast("加载 HOUP 产品线异常: " + e.message, "error");
+            } finally {
+              houpLoadingCount.value = Math.max(0, houpLoadingCount.value - 1);
+            }
+          };
+          const onHOUPDomainChange = () => {
+            houpProdSeq++;
+            houpVerSeq++;
+            houpFileSeq++;
+            houpSuggestSeq++;
+            houpSelectedLineId.value = "";
+            houpSelectedProductId.value = "";
+            houpSelectedVersionId.value = "";
+            houpProductLines.value = [];
+            houpProducts.value = [];
+            houpVersions.value = [];
+            houpFiles.value = [];
+            houpSuggests.value = [];
+            houpResult.value = "";
+            loadHOUPProductLines();
+          };
+          const onHOUPProductLineChange = async () => {
+            const seq = ++houpProdSeq;
+            houpVerSeq++;
+            houpFileSeq++;
+            const targetDomain = houpDomain.value;
+            const targetLine = houpSelectedLineId.value;
+            houpSelectedProductId.value = "";
+            houpSelectedVersionId.value = "";
+            houpProducts.value = [];
+            houpVersions.value = [];
+            houpFiles.value = [];
+            houpResult.value = "";
+            if (!targetLine) return;
+            houpLoadingCount.value++;
+            try {
+              const params = new URLSearchParams({ domain: targetDomain, productLineId: targetLine });
+              const res = await fetch(`/api/houp/products?${params}`).then((r) => r.json());
+              if (seq !== houpProdSeq || houpDomain.value !== targetDomain || houpSelectedLineId.value !== targetLine) return;
+              if (res.code === 0) {
+                houpProducts.value = normalizeHOUPOptions(
+                  extractHOUPArray(res.data),
+                  ["productId", "pbiId", "id", "code"],
+                  ["productName", "name", "zhName", "enName", "title"],
+                );
+              } else {
+                showToast(res.message || "加载 HOUP 产品失败", "error");
+              }
+            } catch (e) {
+              if (seq === houpProdSeq) showToast("加载 HOUP 产品异常: " + e.message, "error");
+            } finally {
+              houpLoadingCount.value = Math.max(0, houpLoadingCount.value - 1);
+            }
+          };
+          const onHOUPProductChange = async () => {
+            const seq = ++houpVerSeq;
+            houpFileSeq++;
+            const targetDomain = houpDomain.value;
+            const targetProd = houpSelectedProductId.value;
+            houpSelectedVersionId.value = "";
+            houpVersions.value = [];
+            houpFiles.value = [];
+            houpResult.value = "";
+            if (!targetProd) return;
+            houpLoadingCount.value++;
+            try {
+              const params = new URLSearchParams({ domain: targetDomain, productId: targetProd });
+              const res = await fetch(`/api/houp/versions?${params}`).then((r) => r.json());
+              if (seq !== houpVerSeq || houpDomain.value !== targetDomain || houpSelectedProductId.value !== targetProd) return;
+              if (res.code === 0) {
+                houpVersions.value = normalizeHOUPOptions(
+                  extractHOUPArray(res.data),
+                  ["versionId", "pbiId", "id", "code"],
+                  ["versionName", "name", "title"],
+                );
+              } else {
+                showToast(res.message || "加载 HOUP 版本失败", "error");
+              }
+            } catch (e) {
+              if (seq === houpVerSeq) showToast("加载 HOUP 版本异常: " + e.message, "error");
+            } finally {
+              houpLoadingCount.value = Math.max(0, houpLoadingCount.value - 1);
+            }
+          };
+          const searchHOUPFiles = async () => {
+            if (!houpSelectedProductId.value) {
+              showToast("请先选择产品", "error");
+              return;
+            }
+            const seq = ++houpFileSeq;
+            const targetDomain = houpDomain.value;
+            const targetProd = houpSelectedProductId.value;
+            const targetVer = houpSelectedVersionId.value;
+            const prodObj = houpProducts.value.find((p) => p.id === targetProd);
+            const verObj = houpVersions.value.find((v) => v.id === targetVer);
+            houpLoadingCount.value++;
+            try {
+              const res = await fetch("/api/houp/files", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  domain: targetDomain,
+                  productLineId: houpSelectedLineId.value,
+                  productId: targetProd,
+                  productName: prodObj ? prodObj.name : "",
+                  versionId: targetVer,
+                  versionName: verObj ? verObj.name : "",
+                }),
+              }).then((r) => r.json());
+              if (seq !== houpFileSeq || houpDomain.value !== targetDomain || houpSelectedProductId.value !== targetProd) return;
+              if (res.code === 0) {
+                houpFiles.value = normalizeHOUPFileRows(res.data);
+                houpResult.value = JSON.stringify(res.data, null, 2);
+                if (houpFiles.value.length === 0) {
+                  showToast("查询完成，未解析出结构化文件列表，已展示原始响应", "info");
+                }
+              } else {
+                showToast(res.message || "HOUP 软件列表查询失败", "error");
+              }
+            } catch (e) {
+              if (seq === houpFileSeq) showToast("HOUP 软件列表查询异常: " + e.message, "error");
+            } finally {
+              houpLoadingCount.value = Math.max(0, houpLoadingCount.value - 1);
+            }
+          };
+          const downloadHOUPFile = async (sf) => {
+            if (houpDownloading.value || !sf || !sf.downloadUrl) return;
+            houpDownloading.value = true;
+            try {
+              const res = await fetch("/api/houp/download", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ fileName: sf.fileName, downloadUrl: sf.downloadUrl }),
+              }).then((r) => r.json());
+              if (res.code === 0) {
+                showToast(`已加入下载队列: ${sf.fileName}`);
+                loadTasks();
+              } else {
+                showToast(res.message || "加入下载队列失败", "error");
+              }
+            } catch (e) {
+              showToast("加入下载队列异常: " + e.message, "error");
+            } finally {
+              houpDownloading.value = false;
+            }
+          };
+          const selectHOUPSuggestItem = (sg) => {
+            if (!sg) return;
+            houpKeyword.value = sg.name || "";
+            if (sg.id && sg.raw && (sg.raw.productId || sg.raw.pbiId)) {
+              const pid = String(sg.raw.productId || sg.raw.pbiId);
+              if (!houpProducts.value.some((p) => p.id === pid)) {
+                houpProducts.value = [{ id: pid, name: sg.name, raw: sg.raw }, ...houpProducts.value];
+              }
+              houpSelectedProductId.value = pid;
+              onHOUPProductChange();
+            }
+          };
           const searchHOUPSuggest = async () => {
-            const res = await fetch(`/api/houp/suggest?keyword=${encodeURIComponent(houpKeyword.value)}`).then((r) => r.json());
-            if (res.code === 0) houpResult.value = JSON.stringify(res.data, null, 2);
-            else showToast(res.message || "HOUP 查询失败", "error");
+            const kw = (houpKeyword.value || "").trim();
+            if (!kw) {
+              showToast("请输入产品或软件关键词", "error");
+              return;
+            }
+            const seq = ++houpSuggestSeq;
+            const targetDomain = houpDomain.value;
+            houpLoadingCount.value++;
+            try {
+              const params = new URLSearchParams({
+                domain: targetDomain,
+                keyword: kw,
+                size: "10",
+              });
+              const res = await fetch(`/api/houp/suggest?${params}`).then((r) => r.json());
+              if (seq !== houpSuggestSeq || houpDomain.value !== targetDomain) return;
+              if (res.code === 0) {
+                houpSuggests.value = normalizeHOUPOptions(
+                  extractHOUPArray(res.data),
+                  ["productId", "pbiId", "id", "code"],
+                  ["productName", "name", "keyword", "title"],
+                );
+                houpResult.value = JSON.stringify(res.data, null, 2);
+              } else {
+                showToast(res.message || "HOUP 查询失败", "error");
+              }
+            } catch (e) {
+              if (seq === houpSuggestSeq) showToast("HOUP 联想查询异常: " + e.message, "error");
+            } finally {
+              houpLoadingCount.value = Math.max(0, houpLoadingCount.value - 1);
+            }
           };
           const loadFavorites = async () => {
             try {
@@ -3067,22 +3747,59 @@
             return out;
           };
           const loadReaderTOC = async () => {
+            const seq = ++readerTOCSeq;
+            const targetLib = readerLibA.value;
             readerTOCFlat.value = [];
             readerAssetURL.value = "";
-            if (!readerLibA.value) return;
-            const res = await fetch(`/api/reader/toc/${encodeURIComponent(readerLibA.value)}`).then((r) => r.json());
-            if (res.code === 0 && Array.isArray(res.data)) readerTOCFlat.value = flattenTOCNodes(res.data);
-            else showToast(res.message || "读取目录失败", "error");
+            if (!targetLib) return;
+            try {
+              const resp = await fetch(`/api/reader/toc/${encodeURIComponent(targetLib)}`);
+              const homePage = (resp.headers.get("X-Reader-HomePage") || "").trim();
+              const res = await resp.json();
+              if (seq !== readerTOCSeq || readerLibA.value !== targetLib) return;
+              if (res.code === 0 && Array.isArray(res.data)) {
+                readerTOCFlat.value = flattenTOCNodes(res.data);
+                if (homePage) {
+                  openReaderAsset(homePage);
+                } else {
+                  const firstNav = readerTOCFlat.value.find((item) => item && item.url);
+                  if (firstNav) openReaderAsset(firstNav.url);
+                }
+              } else {
+                showToast(res.message || "读取目录失败", "error");
+              }
+            } catch (e) {
+              if (seq === readerTOCSeq) showToast("读取离线文档目录失败: " + e.message, "error");
+            }
           };
           const openReaderAsset = (u) => {
             if (!readerLibA.value || !u) return;
-            readerAssetURL.value = `/api/reader/asset/${encodeURIComponent(readerLibA.value)}/${u.replace(/^\/+/, "")}`;
+            const raw = String(u).trim();
+            if (!raw) return;
+            const hashIdx = raw.indexOf("#");
+            const hashPart = hashIdx >= 0 ? raw.slice(hashIdx) : "";
+            const withoutHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+            const queryIdx = withoutHash.indexOf("?");
+            const pathOnly = (queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash).replace(/\\/g, "/");
+            if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathOnly)) return;
+            const segs = pathOnly.replace(/^\/+/, "").split("/").filter(Boolean);
+            if (segs.length === 0 || segs.some((s) => s === "." || s === "..")) return;
+            const encodedPath = segs.map((s) => encodeURIComponent(s)).join("/");
+            readerAssetURL.value = `/api/reader/asset/${encodeURIComponent(readerLibA.value)}/${encodedPath}${hashPart}`;
           };
           const runTOCDiff = async () => {
+            if (readerDiffLoading.value) return;
             if (!readerLibA.value || !readerLibB.value) { showToast("请选择两个文档库进行对比", "error"); return; }
-            const res = await fetch(`/api/reader/diff?libA=${encodeURIComponent(readerLibA.value)}&libB=${encodeURIComponent(readerLibB.value)}`).then((r) => r.json());
-            if (res.code === 0) readerDiff.value = res.data;
-            else showToast(res.message || "对比失败", "error");
+            readerDiffLoading.value = true;
+            try {
+              const res = await fetch(`/api/reader/diff?libA=${encodeURIComponent(readerLibA.value)}&libB=${encodeURIComponent(readerLibB.value)}`).then((r) => r.json());
+              if (res.code === 0) readerDiff.value = res.data;
+              else showToast(res.message || "对比失败", "error");
+            } catch (e) {
+              showToast("目录对比请求异常: " + e.message, "error");
+            } finally {
+              readerDiffLoading.value = false;
+            }
           };
 
           // ---------------- Phase 1: ICSLite 直查与本地文档库 ----------------
@@ -4255,6 +4972,7 @@
             await loadLocalLibraries();
             await loadTasks();
             await loadTrashedTasks();
+            await loadOfflineQueueItems();
             await checkCrawlStatus();
             setInterval(checkCrawlStatus, 4000);
             setInterval(checkCategorySyncStatus, 3000);
@@ -4377,8 +5095,16 @@
             openRedirectLink,
             authStatus,
             manualMToken,
+            authLoginNonce,
+            authLoginURL,
+            authBusy,
             browserDLStatus,
             trashedTasks,
+            offlineQueueItems,
+            selectedOfflineQueueIDs,
+            offlineQueueLoading,
+            isAllOfflineQueueSelected,
+            isOfflineItemRepeated,
             loadAuthStatus,
             startUniportalLogin,
             submitManualMToken,
@@ -4386,17 +5112,36 @@
             loadBrowserDLStatus,
             registerProtocol,
             unregisterProtocol,
+            loadOfflineQueueItems,
             pullOfflineQueue,
+            toggleOfflineQueueSelectAll,
+            enqueueSelectedOfflineQueue,
+            deleteSelectedOfflineQueue,
+            clearOfflineQueueStaging,
             exportTasksCSV,
             loadTrashedTasks,
             restoreTask,
             permanentDeleteTask,
             proxyForm,
+            proxySaving,
+            proxyTesting,
             saveProxyConfig,
             testProxyConfig,
             houpCertStatus,
             houpCertLoading,
             houpCertError,
+            houpDomain,
+            houpProductLines,
+            houpProducts,
+            houpVersions,
+            houpSelectedLineId,
+            houpSelectedProductId,
+            houpSelectedVersionId,
+            houpFiles,
+            houpSuggests,
+            houpLoading,
+            houpDownloading,
+            houpShowRawJSON,
             houpKeyword,
             houpResult,
             systemLogs,
@@ -4404,6 +5149,13 @@
             filteredSystemLogs,
             issueHOUPCert,
             renewHOUPCert,
+            loadHOUPProductLines,
+            onHOUPDomainChange,
+            onHOUPProductLineChange,
+            onHOUPProductChange,
+            searchHOUPFiles,
+            downloadHOUPFile,
+            selectHOUPSuggestItem,
             searchHOUPSuggest,
             favorites,
             isFavorite,
@@ -4416,6 +5168,7 @@
             readerTOCFlat,
             readerAssetURL,
             readerDiff,
+            readerDiffLoading,
             loadReaderTOC,
             openReaderAsset,
             runTOCDiff,

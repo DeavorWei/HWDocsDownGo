@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -366,6 +367,76 @@ func (h *ServerHandler) DownloadHOUPSoftware(c *gin.Context) {
 
 // ---------------- 文件签名校验与 CRL ----------------
 
+// isPathConfinedToBase 严格校验目标路径位于基准目录内：
+// 1. 逐段拦截 Windows 尾随空格/点号穿越段（如 ".. " / ".. ."，防止 Win32 CreateFileW 剥离尾随空格逃逸）；
+// 2. 通过 filepath.Abs 与 filepath.EvalSymlinks（向上解析最近存在的祖先目录）防止符号链接/联接点逃逸。
+func isPathConfinedToBase(baseDir, targetPath string) bool {
+	if strings.TrimSpace(baseDir) == "" || strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	// 先检查原始路径的每一段，拦截 Windows 尾随点/空格伪装段
+	rawNorm := strings.ReplaceAll(targetPath, "\\", "/")
+	for _, seg := range strings.Split(rawNorm, "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == ".." || seg == "." {
+			// 允许 "." 仅在规范化后由 Rel 判定；明确含 ".." 或尾随点空格伪装直接拒绝
+			if seg == ".." {
+				return false
+			}
+			continue
+		}
+		trimmed := strings.TrimRight(seg, " .")
+		if trimmed == "" || trimmed == "." || trimmed == ".." {
+			return false
+		}
+	}
+
+	absBase, err1 := filepath.Abs(filepath.Clean(baseDir))
+	absTarget, err2 := filepath.Abs(filepath.Clean(targetPath))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+
+	realBase := absBase
+	if resolved, rErr := filepath.EvalSymlinks(absBase); rErr == nil {
+		realBase = resolved
+	}
+	// 对目标路径解析符号链接（若叶节点尚不存在，则逐级向上解析最近的已存在目录再拼回后缀）
+	realTarget := absTarget
+	if resolved, rErr := filepath.EvalSymlinks(absTarget); rErr == nil {
+		realTarget = resolved
+	} else {
+		cur := absTarget
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			tail = append([]string{filepath.Base(cur)}, tail...)
+			cur = parent
+			if _, stErr := os.Stat(cur); stErr == nil {
+				if resolvedParent, pErr := filepath.EvalSymlinks(cur); pErr == nil {
+					parts := append([]string{resolvedParent}, tail...)
+					realTarget = filepath.Join(parts...)
+				}
+				break
+			}
+		}
+	}
+	realRel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+		return false
+	}
+	return true
+}
+
 func (h *ServerHandler) VerifyLocalFile(c *gin.Context) {
 	if h.verifier == nil {
 		fail(c, 500, "验签模块未初始化")
@@ -379,14 +450,11 @@ func (h *ServerHandler) VerifyLocalFile(c *gin.Context) {
 		fail(c, 400, "请提供 filePath 和 sigPath")
 		return
 	}
-	// 安全约束：仅允许校验下载目录内的文件
-	base := filepath.Clean(config.GetConfig().DownloadDir)
-	for _, p := range []string{req.FilePath, req.SigPath} {
-		rel, err := filepath.Rel(base, filepath.Clean(p))
-		if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-			fail(c, 403, "仅允许校验下载目录内的文件")
-			return
-		}
+	// 安全约束：严格校验路径（含 Win32 尾随空格/点号与符号链接）均落在下载目录内
+	base := config.GetConfig().DownloadDir
+	if !isPathConfinedToBase(base, req.FilePath) || !isPathConfinedToBase(base, req.SigPath) {
+		fail(c, 403, "仅允许校验下载目录内的文件")
+		return
 	}
 	success(c, h.verifier.VerifyFile(req.FilePath, req.SigPath))
 }

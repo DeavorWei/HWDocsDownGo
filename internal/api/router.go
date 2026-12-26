@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,15 +15,27 @@ import (
 	"hwdocsdown/internal/logger"
 )
 
-// isLocalOrigin 判断是否为合法的本地源
+// isLocalOrigin 严格解析 Origin URL，仅允许本机 localhost / 127.0.0.1 / ::1 的 http(s) 来源，杜绝前缀/userinfo 绕过
 func isLocalOrigin(origin string) bool {
+	origin = strings.TrimSpace(origin)
 	if origin == "" {
 		return true
 	}
-	return strings.HasPrefix(origin, "http://localhost") ||
-		strings.HasPrefix(origin, "http://127.0.0.1") ||
-		strings.HasPrefix(origin, "https://localhost") ||
-		strings.HasPrefix(origin, "https://127.0.0.1")
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 // SetupRouter 配置 Gin HTTP 路由
@@ -31,10 +44,18 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 
-	// 【安全加固】：CORS 中间件收紧至仅允许本地客户端
+	// 【安全加固】：CORS / CSRF 中间件严格拦截非本地 Origin（仅放行主端口 ICSLite 兼容 WS 由其专用白名单校验）
 	r.Use(func(c *gin.Context) {
-		origin := c.Request.Header.Get("Origin")
-		if isLocalOrigin(origin) {
+		origin := strings.TrimSpace(c.Request.Header.Get("Origin"))
+		isCompatWS := c.Request.URL.Path == "/icslite/websocket/dl/message/processing"
+		if origin != "" && !isCompatWS && !isLocalOrigin(origin) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"code":    403,
+				"message": "拒绝非本地来源的跨域请求",
+			})
+			return
+		}
+		if origin != "" && isLocalOrigin(origin) {
 			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
 			c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
@@ -111,7 +132,10 @@ func SetupRouter(h *ServerHandler, staticFS fs.FS) *gin.Engine {
 		apiGroup.POST("/browser-dl/unregister", h.UnregisterBrowserDLProtocol)
 		apiGroup.POST("/browser-dl/compat/toggle", h.ToggleBrowserDLCompat)
 		apiGroup.GET("/browser-dl/offline-queue/count", h.GetOfflineQueueCount)
+		apiGroup.GET("/browser-dl/offline-queue/items", h.GetOfflineQueueItems)
 		apiGroup.POST("/browser-dl/offline-queue/pull", h.PullOfflineQueue)
+		apiGroup.POST("/browser-dl/offline-queue/enqueue", h.EnqueueOfflineQueueItems)
+		apiGroup.POST("/browser-dl/offline-queue/delete", h.DeleteOfflineQueueItems)
 
 		// 爬虫接口
 		apiGroup.POST("/crawl/start", h.StartCrawl)
