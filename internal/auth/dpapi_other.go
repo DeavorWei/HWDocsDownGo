@@ -12,6 +12,10 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 const aesPrefix = "aes:"
@@ -24,7 +28,12 @@ func deriveMachineKey() []byte {
 }
 
 // EncryptSecret 非 Windows 平台使用本机特征派生密钥 + AES-256-GCM 加密
-func EncryptSecret(plaintext string) (string, error) {
+func EncryptSecret(plaintext string) (result string, err error) {
+	defer func() {
+		if err != nil {
+			logger.Error("AES 凭据加密失败", zap.Error(err))
+		}
+	}()
 	if plaintext == "" {
 		return "", nil
 	}
@@ -48,7 +57,12 @@ func EncryptSecret(plaintext string) (string, error) {
 }
 
 // DecryptSecret 非 Windows 平台解密 AES-256-GCM 密文（兼容未加密历史明文）
-func DecryptSecret(ciphertext string) (string, error) {
+func DecryptSecret(ciphertext string) (plain string, err error) {
+	defer func() {
+		if err != nil {
+			logger.Error("AES 凭据解密失败", zap.Error(err))
+		}
+	}()
 	if ciphertext == "" {
 		return "", nil
 	}

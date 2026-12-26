@@ -94,6 +94,50 @@ func IsWsfCheckError(err error) bool {
 	return strings.Contains(errMsg, "wsf check error") || strings.Contains(errMsg, "support-productservice-010001")
 }
 
+// 对应 ICSLite IcsLiteWebInterceptor.AUTH_URL_KEY_SET：仅白名单 /icsliteweb/ 接口发送 ssouuid（且均不发送 Cookie/Referer/sec-*）
+var icsLiteSSOUUIDPaths = []string{
+	"/icsliteweb/api/clientdocinfo/getdocinfos",
+	"/icsliteweb/api/clientdocinfo/getprodvers",
+	"/icsliteweb/api/clientdocinfo/getofficedocinfos",
+	"/icsliteweb/api/offlinedownload/list/count",
+	"/icsliteweb/api/offlinedownload/list",
+	"/icsliteweb/api/soft/version/list",
+	"/icsliteweb/api/collect/log",
+	"/icsliteweb/api/collect/verify/log",
+	"/icsliteweb/api/upgrade/role/match",
+	"/icsliteweb/api/privacy/record",
+	"/icsliteweb/api/privacy/resign/query",
+	"/icsliteweb/api/oauth2/queryuserupgraderinfo",
+	"/icsliteweb/api/oauth2/permission/applyactiveaccount",
+	"/icsliteweb/rest/v1/hdxreadingpartnerformap",
+	"/icsliteweb/api/client/uem/pv/create",
+	"/icsliteweb/api/client/uem/available/query",
+	"/icsliteweb/api/client/uem/pp/create",
+	"/icsliteweb/api/client/tangent/iknow/appdata/create",
+}
+
+func isICSLiteWebRequest(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return strings.Contains(rawURL, "/icsliteweb/")
+	}
+	return strings.HasPrefix(u.Path, "/icsliteweb/")
+}
+
+func shouldSendICSLiteSSOUUID(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	path := rawURL
+	if err == nil {
+		path = u.Path
+	}
+	for _, prefix := range icsLiteSSOUUIDPaths {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // isRetryableHTTPStatus 判断非 2xx HTTP 状态码是否属于可重试的临时/频控异常
 func isRetryableHTTPStatus(statusCode int, respBodyStr string) bool {
 	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusRequestTimeout {
@@ -198,38 +242,61 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 			return nil, fmt.Errorf("创建请求失败: %w", err)
 		}
 
-		// 完整对齐现代 Chrome 浏览器标头规范
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
-		req.Header.Set("Accept", "application/json, text/plain, */*")
-		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7,zh-HK;q=0.6,ja;q=0.5")
-		req.Header.Set("sec-ch-ua", `"Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"`)
-		req.Header.Set("sec-ch-ua-mobile", "?0")
-		req.Header.Set("sec-ch-ua-platform", `"Windows"`)
-		req.Header.Set("sec-fetch-dest", "empty")
-		req.Header.Set("sec-fetch-mode", "cors")
-		req.Header.Set("sec-fetch-site", "same-origin")
-
-		if len(body) > 0 {
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Origin", "https://support.huawei.com")
-		}
-		if referer != "" {
-			req.Header.Set("Referer", referer)
+		isICSLite := isICSLiteWebRequest(urlStr)
+		if isICSLite {
+			// 对齐 IcsLiteWebInterceptor：/icsliteweb/* 不附带 Chrome sec-*、Origin、Referer 及 Cookie，仅白名单路径发送 ssouuid
+			req.Header.Set("Accept", "application/json, text/plain, */*")
+			if len(body) > 0 {
+				req.Header.Set("Content-Type", "application/json; charset=utf-8")
+			}
+			if ssoUUID != "" && shouldSendICSLiteSSOUUID(urlStr) {
+				req.Header.Set("ssouuid", ssoUUID)
+			}
 		} else {
-			req.Header.Set("Referer", "https://support.huawei.com/enterprise/zh/index.html")
-		}
-		req.Header.Set("Cookie", cookieStr)
-		if ssoUUID != "" && strings.Contains(urlStr, "/icsliteweb/") {
-			req.Header.Set("ssouuid", ssoUUID)
+			// 完整对齐现代 Chrome 浏览器标头规范（用于企业网文档页与非 /icsliteweb/ 接口）
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
+			req.Header.Set("Accept", "application/json, text/plain, */*")
+			req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7,zh-HK;q=0.6,ja;q=0.5")
+			req.Header.Set("sec-ch-ua", `"Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"`)
+			req.Header.Set("sec-ch-ua-mobile", "?0")
+			req.Header.Set("sec-ch-ua-platform", `"Windows"`)
+			req.Header.Set("sec-fetch-dest", "empty")
+			req.Header.Set("sec-fetch-mode", "cors")
+			req.Header.Set("sec-fetch-site", "same-origin")
+
+			if len(body) > 0 {
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Origin", "https://support.huawei.com")
+			}
+			if referer != "" {
+				req.Header.Set("Referer", referer)
+			} else {
+				req.Header.Set("Referer", "https://support.huawei.com/enterprise/zh/index.html")
+			}
+			req.Header.Set("Cookie", cookieStr)
 		}
 		for k, v := range extraHeaders {
-			if strings.TrimSpace(v) != "" {
-				req.Header.Set(k, v)
+			if strings.TrimSpace(v) == "" {
+				continue
 			}
+			if isICSLite {
+				lk := strings.ToLower(strings.TrimSpace(k))
+				if lk == "cookie" || lk == "referer" || lk == "origin" || strings.HasPrefix(lk, "sec-") {
+					continue
+				}
+			}
+			req.Header.Set(k, v)
 		}
 
 		startTime := time.Now()
-		resp, err := c.client.Do(req)
+		httpCli := c.client
+		if isICSLite && httpCli != nil && httpCli.Jar != nil {
+			// 对齐 IcsLiteWebInterceptor：浅拷贝客户端并清空 CookieJar，杜绝共享 Jar 自动附带 Cookie
+			cloned := *httpCli
+			cloned.Jar = nil
+			httpCli = &cloned
+		}
+		resp, err := httpCli.Do(req)
 		latency := time.Since(startTime)
 
 		if err != nil {

@@ -56,7 +56,7 @@ func ClassifyDownloadSource(rawURL, partNo string) string {
 	}
 }
 
-// BuildHOUPFallbackURL 当 HOUP 节点发生 IO 错误时，回退至官网 download.huawei.com
+// BuildHOUPFallbackURL 当 HOUP 节点发生 IO 错误时，回退至官网 download.huawei.com（保留原始 Query 字符串不重新编码）
 func BuildHOUPFallbackURL(rawURL string) (string, bool) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -66,11 +66,15 @@ func BuildHOUPFallbackURL(rawURL string) (string, bool) {
 	if host != "download.houp.huawei.com" {
 		return "", false
 	}
-	q := u.Query()
-	if q.Get("actionFlag") == "" {
-		q.Set("actionFlag", "download")
+	rawQuery := u.RawQuery
+	if u.Query().Get("actionFlag") == "" {
+		if rawQuery == "" {
+			rawQuery = "actionFlag=download"
+		} else {
+			rawQuery = rawQuery + "&actionFlag=download"
+		}
 	}
-	return "https://download.huawei.com/dl/download.do?" + q.Encode(), true
+	return "https://download.huawei.com/dl/download.do?" + rawQuery, true
 }
 
 // ExtractZipSafe 解压 ZIP/HDX/HWICS 前执行 4 倍磁盘空间预检与严格防 ZipSlip 路径校验

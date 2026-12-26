@@ -65,8 +65,12 @@ func BuildChunkPlan(urlStr string, totalBytes, chunkSize int64) *ChunkState {
 	}
 }
 
-// LoadChunkState 读取已有 .info 分片状态；若 URL/总大小不匹配返回 nil
+// LoadChunkState 读取已有 .info 分片状态；若临时文件不存在、体积不符或 URL/总大小不匹配返回 nil
 func LoadChunkState(tempPath, urlStr string, totalBytes int64) *ChunkState {
+	fi, err := os.Stat(tempPath)
+	if err != nil || fi.IsDir() || fi.Size() != totalBytes {
+		return nil
+	}
 	data, err := os.ReadFile(ChunkInfoPath(tempPath))
 	if err != nil {
 		return nil
@@ -77,6 +81,16 @@ func LoadChunkState(tempPath, urlStr string, totalBytes int64) *ChunkState {
 	}
 	if st.TotalBytes != totalBytes || (st.URL != "" && urlStr != "" && st.URL != urlStr) || len(st.Chunks) == 0 {
 		return nil
+	}
+	for i := range st.Chunks {
+		ch := &st.Chunks[i]
+		expectedLen := ch.End - ch.Start + 1
+		if ch.Start < 0 || ch.End < ch.Start || ch.End >= totalBytes || ch.Downloaded < 0 || ch.Downloaded > expectedLen {
+			return nil
+		}
+		if ch.Done && ch.Downloaded < expectedLen {
+			ch.Done = false
+		}
 	}
 	return &st
 }
@@ -101,6 +115,22 @@ func (s *ChunkState) TotalDownloaded() int64 {
 		sum += c.Downloaded
 	}
 	return sum
+}
+
+// AllChunksComplete 检查所有分片均已完整落盘
+func (s *ChunkState) AllChunksComplete() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.Chunks) == 0 {
+		return false
+	}
+	for _, c := range s.Chunks {
+		expected := c.End - c.Start + 1
+		if !c.Done || c.Downloaded != expected {
+			return false
+		}
+	}
+	return true
 }
 
 // SaveAtomic 原子写入 .info.tmp 后 Rename 为 .info，避免断电/崩溃损毁续传指针

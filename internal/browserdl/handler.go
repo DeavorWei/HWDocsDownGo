@@ -2,12 +2,13 @@ package browserdl
 
 import (
 	"encoding/json"
-	"fmt"
+	"html"
 	"net/http"
-	"os"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
@@ -29,6 +30,19 @@ type ConfigProvider struct {
 	OnOpenDownloadTab func()
 }
 
+// wsClient 表示一条已建立的浏览器接管连接；每条连接串行写，避免 gorilla/websocket 并发写 panic。
+type wsClient struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+}
+
+func (c *wsClient) writeText(payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return c.conn.WriteMessage(websocket.TextMessage, payload)
+}
+
 // Handler 处理来自华为官网浏览器的 ICSLite 兼容 WebSocket 协议
 type Handler struct {
 	enqueuer TaskEnqueuer
@@ -36,6 +50,9 @@ type Handler struct {
 	upgrader websocket.Upgrader
 	dirMu    sync.RWMutex
 	lastDir  string
+
+	connMu sync.Mutex
+	conns  map[*wsClient]struct{}
 }
 
 // NewHandler 创建浏览器下载接管处理器
@@ -43,6 +60,7 @@ func NewHandler(enqueuer TaskEnqueuer, cfg ConfigProvider) *Handler {
 	h := &Handler{
 		enqueuer: enqueuer,
 		cfg:      cfg,
+		conns:    make(map[*wsClient]struct{}),
 	}
 	h.upgrader = websocket.Upgrader{
 		ReadBufferSize:  8192,
@@ -62,24 +80,83 @@ func NewHandler(enqueuer TaskEnqueuer, cfg ConfigProvider) *Handler {
 	return h
 }
 
-// ServeWS 处理单个 WebSocket 连接（1MB 读上限，写串行化）
+func (h *Handler) addClient(c *wsClient) {
+	h.connMu.Lock()
+	if h.conns == nil {
+		h.conns = make(map[*wsClient]struct{})
+	}
+	h.conns[c] = struct{}{}
+	h.connMu.Unlock()
+}
+
+func (h *Handler) removeClient(c *wsClient) {
+	h.connMu.Lock()
+	delete(h.conns, c)
+	h.connMu.Unlock()
+}
+
+// activeConnections 返回当前活跃的兼容 WS 连接数（供测试与诊断使用）。
+func (h *Handler) activeConnections() int {
+	h.connMu.Lock()
+	defer h.connMu.Unlock()
+	return len(h.conns)
+}
+
+// CloseAll 关闭并移除所有活跃的浏览器接管 WebSocket 连接（在 CompatServer.Stop 时调用）。
+func (h *Handler) CloseAll() {
+	h.connMu.Lock()
+	clients := make([]*wsClient, 0, len(h.conns))
+	for c := range h.conns {
+		clients = append(clients, c)
+	}
+	h.conns = make(map[*wsClient]struct{})
+	h.connMu.Unlock()
+
+	for _, c := range clients {
+		_ = c.conn.Close()
+	}
+}
+
+// broadcastResponse 将响应序列化为标准线协议 JSON 并广播到所有活跃连接
+// （包含发起本次请求的连接），对齐 ICSLite DlWebSocketHandler 的会话广播语义。
+func (h *Handler) broadcastResponse(resp WSResponse) {
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		logger.Warn("序列化浏览器接管 WS 响应失败", zap.Error(err))
+		return
+	}
+	h.connMu.Lock()
+	clients := make([]*wsClient, 0, len(h.conns))
+	for c := range h.conns {
+		clients = append(clients, c)
+	}
+	h.connMu.Unlock()
+
+	for _, c := range clients {
+		if err := c.writeText(payload); err != nil {
+			logger.Debug("浏览器接管 WS 广播失败，移除失效连接", zap.Error(err))
+			h.removeClient(c)
+			_ = c.conn.Close()
+		}
+	}
+}
+
+// ServeWS 处理单个 WebSocket 连接（1MB 读上限，写串行化，连接登记后参与全局广播）
 func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		logger.Warn("浏览器接管 WS 握手升级失败", zap.String("origin", r.Header.Get("Origin")), zap.Error(err))
 		return
 	}
-	defer conn.Close()
 	conn.SetReadLimit(MaxWSMessageSize)
+	client := &wsClient{conn: conn}
+	h.addClient(client)
 	logger.Info("浏览器下载接管 WS 已建立连接", zap.String("origin", r.Header.Get("Origin")), zap.String("remoteAddr", r.RemoteAddr))
-	defer logger.Debug("浏览器下载接管 WS 连接已关闭", zap.String("remoteAddr", r.RemoteAddr))
-
-	var writeMu sync.Mutex
-	sendJSON := func(resp WSResponse) {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.WriteJSON(resp)
-	}
+	defer func() {
+		h.removeClient(client)
+		_ = conn.Close()
+		logger.Debug("浏览器下载接管 WS 连接已关闭", zap.String("remoteAddr", r.RemoteAddr))
+	}()
 
 	for {
 		_, msgBytes, err := conn.ReadMessage()
@@ -87,137 +164,244 @@ func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		resp := h.DispatchMessage(msgBytes)
-		sendJSON(resp)
+		h.broadcastResponse(resp)
 	}
 }
 
-// DispatchMessage 解析并分发 10 种 ICSLite 兼容 WS RPC 消息（便于直接单元测试）
+// DispatchMessage 解析并分发 ICSLite 兼容 WS RPC 消息（便于直接单元测试）。
+// 收到的标准帧为 {"type":"...","message":"..."}，返回的 WSResponse 同样仅含 type/message。
 func (h *Handler) DispatchMessage(raw []byte) WSResponse {
 	var msg WSMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		logger.Warn("收到非法浏览器接管 WS JSON 报文", zap.Error(err))
-		return WSResponse{Code: 400, Message: "无效的 JSON 报文"}
+		return WSResponse{Type: "Service", Message: "400"}
 	}
 	logger.Debug("处理浏览器接管 WS 消息", zap.String("type", msg.Type), zap.Int("rawBytes", len(raw)))
 
 	switch msg.Type {
 	case MsgSupportVersion, MsgSupportHOUPVersion, MsgSupportNCEEasyGetVer, MsgICSLiteCommonVersion:
-		return WSResponse{Type: msg.Type, Code: 0, Data: CompatVersion}
+		return WSResponse{Type: msg.Type, Message: CompatVersion}
 
 	case MsgSupportDefaultDir:
-		dir := h.getCurrentDir()
-		return WSResponse{Type: msg.Type, Code: 0, Data: dir}
+		return WSResponse{Type: MsgSupportDefaultDir, Message: h.getCurrentDir()}
 
 	case MsgSupportNewDir:
-		base := h.getRootDir()
-		subRaw := msg.Dir
-		if subRaw == "" {
-			if s, ok := msg.Data.(string); ok {
-				subRaw = s
-			}
-		}
-		safeSub, err := SanitizeOfferingDir(subRaw)
-		if err != nil {
-			return WSResponse{Type: msg.Type, Code: 400, Message: err.Error()}
-		}
-		target := filepath.Join(base, safeSub)
-		if err := os.MkdirAll(target, 0755); err != nil {
-			return WSResponse{Type: msg.Type, Code: 500, Message: "创建目录失败: " + err.Error()}
-		}
-		h.setLastDir(target)
-		return WSResponse{Type: msg.Type, Code: 0, Data: target}
+		// 对齐 NewDlDirMessageImpl：不创建任何目录，仅返回当前目录信息。
+		return WSResponse{Type: MsgSupportDefaultDir, Message: h.newDirMessage()}
 
 	case MsgSupportChooseDir:
-		initial := h.getCurrentDir()
-		if h.cfg.ChooseDir == nil {
-			return WSResponse{Type: msg.Type, Code: 0, Data: initial}
-		}
-		chosen, err := h.cfg.ChooseDir(initial)
-		if err != nil {
-			return WSResponse{Type: msg.Type, Code: 500, Message: err.Error()}
-		}
-		if chosen == "" {
-			chosen = initial
-		}
-		h.setLastDir(chosen)
-		return WSResponse{Type: msg.Type, Code: 0, Data: chosen}
+		return WSResponse{Type: MsgSupportChooseDir, Message: h.chooseDir()}
 
 	case MsgSupportRepeatTask:
-		tasks := extractTasks(msg)
-		var repeated []TaskDTO
-		for _, t := range tasks {
-			if h.enqueuer != nil && h.enqueuer.HasDuplicateTask(t.FileName, t.DownloadURL) {
-				t.Repeated = true
-				repeated = append(repeated, t)
-			}
-		}
-		return WSResponse{Type: msg.Type, Code: 0, Data: repeated}
+		return WSResponse{Type: MsgSupportRepeatTask, Message: h.repeatTasksMessage(msg)}
 
 	case MsgSupportDL, MsgICSLiteCommonDL:
-		tasks := extractTasks(msg)
-		if len(tasks) == 0 {
-			return WSResponse{Type: msg.Type, Code: 400, Message: "任务列表为空"}
-		}
-		baseDir := h.getRootDir()
-		var accepted []string
-		var rejected []string
-		for _, t := range tasks {
-			if !IsAllowedDownloadURL(t.DownloadURL) {
-				rejected = append(rejected, fmt.Sprintf("拒绝非华为白名单域名直链: %s", t.FileName))
-				continue
-			}
-			safeSub, err := SanitizeOfferingDir(t.OfferingDir)
-			if err != nil {
-				rejected = append(rejected, fmt.Sprintf("非法子目录 %s: %v", t.OfferingDir, err))
-				continue
-			}
-			if safeSub != "" {
-				t.DownloadDir = filepath.Join(baseDir, safeSub)
-			} else if strings.TrimSpace(t.DownloadDir) == "" {
-				t.DownloadDir = baseDir
-			} else {
-				// 安全收敛：浏览器指定的绝对下载目录若存在且在默认目录内才允许，否则落回默认目录
-				cleanBase := filepath.Clean(baseDir)
-				cleanTarget := filepath.Clean(t.DownloadDir)
-				rel, rErr := filepath.Rel(cleanBase, cleanTarget)
-				if rErr != nil || strings.HasPrefix(rel, "..") {
-					t.DownloadDir = baseDir
-				} else {
-					t.DownloadDir = cleanTarget
-				}
-			}
-			if h.enqueuer != nil {
-				tid, err := h.enqueuer.EnqueueBrowserTask(t)
-				if err != nil {
-					rejected = append(rejected, err.Error())
-					continue
-				}
-				accepted = append(accepted, tid)
-			}
-		}
-		if msg.Type == MsgSupportDL && len(accepted) > 0 && h.cfg.OnOpenDownloadTab != nil {
-			h.cfg.OnOpenDownloadTab()
-		}
-		logger.Info("浏览器下载接管批次入队完成",
-			zap.String("msgType", msg.Type),
-			zap.Int("accepted", len(accepted)),
-			zap.Int("rejected", len(rejected)),
-		)
-		if len(rejected) > 0 {
-			logger.Warn("浏览器下载接管部分任务被拒绝", zap.Strings("reasons", rejected))
-		}
-		return WSResponse{
-			Type: msg.Type,
-			Code: 0,
-			Data: map[string]interface{}{
-				"accepted": accepted,
-				"rejected": rejected,
-			},
-		}
+		return WSResponse{Type: msg.Type, Message: h.downloadTasksMessage(msg)}
 
 	default:
-		return WSResponse{Type: msg.Type, Code: 404, Message: "不支持的消息类型: " + msg.Type}
+		return WSResponse{Type: "Service", Message: "404"}
 	}
+}
+
+// newDirMessage 构造 LastNewDlDirMessage 对应的 JSON 字符串（对齐 ICSLite DownloadSettingDto 字符串字段契约）。
+func (h *Handler) newDirMessage() string {
+	payload := struct {
+		Path               string   `json:"path"`
+		Number             string   `json:"number"`
+		Speed              string   `json:"speed"`
+		SpeedType          string   `json:"speedType"`
+		BackupDownloadDirs []string `json:"backupDownloadDirs"`
+	}{
+		Path:               h.getCurrentDir(),
+		Number:             "5",
+		Speed:              "",
+		SpeedType:          "0",
+		BackupDownloadDirs: []string{},
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// chooseDir 执行浏览器“选择目录”交互；失败或取消时回退到当前默认目录（不改写全局默认下载目录，与 ICSLite 保持一致）。
+func (h *Handler) chooseDir() string {
+	initial := h.getCurrentDir()
+	if h.cfg.ChooseDir == nil {
+		return initial
+	}
+	chosen, err := h.cfg.ChooseDir(initial)
+	if err != nil {
+		logger.Warn("浏览器接管选择目录失败，回退当前目录", zap.Error(err))
+		return initial
+	}
+	chosen = strings.TrimSpace(chosen)
+	if chosen == "" {
+		return initial
+	}
+	return chosen
+}
+
+// repeatTasksMessage 解析任务数组、按 URL 查重并为每个任务回填 repeated 标记。
+func (h *Handler) repeatTasksMessage(msg WSMessage) string {
+	tasks, _ := extractTasks(msg)
+	if tasks == nil {
+		tasks = []TaskDTO{}
+	}
+	out := make([]TaskDTO, len(tasks))
+	for i, t := range tasks {
+		t.Repeated = h.isDuplicateURL(t.DownloadURL)
+		out[i] = t
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		logger.Warn("序列化浏览器接管查重结果失败", zap.Error(err))
+		return "[]"
+	}
+	return string(b)
+}
+
+// isDuplicateURL 仅按 URL 查重：trim 后同时匹配原始 URL 与 HTML 反转义后的 URL。
+func (h *Handler) isDuplicateURL(rawURL string) bool {
+	if h.enqueuer == nil {
+		return false
+	}
+	raw := strings.TrimSpace(rawURL)
+	unescaped := strings.TrimSpace(html.UnescapeString(rawURL))
+	if raw != "" && h.enqueuer.HasDuplicateTask("", raw) {
+		return true
+	}
+	if unescaped != "" && unescaped != raw && h.enqueuer.HasDuplicateTask("", unescaped) {
+		return true
+	}
+	return false
+}
+
+// downloadTasksMessage 解析任务数组、规范化字段、校验来源并逐个入队。
+func (h *Handler) downloadTasksMessage(msg WSMessage) string {
+	tasks, parseOK := extractTasks(msg)
+	if !parseOK {
+		return "false"
+	}
+	baseDir := h.getRootDir()
+	enqueued := 0
+	for _, t := range tasks {
+		t.FileName = html.UnescapeString(t.FileName)
+		t.DownloadURL = normalizeDownloadURL(t.DownloadURL)
+		if !isAllowedOrPartNoDownloadURL(t.DownloadURL) {
+			logger.Warn("拒绝浏览器接管下载任务：非华为白名单或 partNo 直链",
+				zap.String("fileName", t.FileName), zap.String("downloadUrl", t.DownloadURL))
+			continue
+		}
+		safeSub, err := SanitizeOfferingDir(t.OfferingDir)
+		if err != nil {
+			logger.Warn("拒绝浏览器接管下载任务：非法 offeringDir",
+				zap.String("fileName", t.FileName), zap.String("offeringDir", t.OfferingDir), zap.Error(err))
+			continue
+		}
+		switch {
+		case safeSub != "":
+			t.DownloadDir = filepath.Join(baseDir, safeSub)
+		case strings.TrimSpace(t.DownloadDir) == "":
+			t.DownloadDir = baseDir
+		default:
+			t.DownloadDir = resolveDownloadDir(baseDir, t.DownloadDir)
+		}
+		if h.enqueuer == nil {
+			continue
+		}
+		if _, err := h.enqueuer.EnqueueBrowserTask(t); err != nil {
+			logger.Warn("浏览器接管下载任务入队失败",
+				zap.String("fileName", t.FileName), zap.String("downloadUrl", t.DownloadURL), zap.Error(err))
+			continue
+		}
+		enqueued++
+	}
+
+	if msg.Type == MsgSupportDL && h.cfg.OnOpenDownloadTab != nil {
+		h.cfg.OnOpenDownloadTab()
+	}
+
+	logger.Info("浏览器下载接管批次处理完成",
+		zap.String("msgType", msg.Type),
+		zap.Int("incoming", len(tasks)),
+		zap.Int("enqueued", enqueued),
+	)
+	if len(tasks) == 0 || enqueued > 0 {
+		return "true"
+	}
+	return "false"
+}
+
+// normalizeDownloadURL 将浏览器省略协议的 //host/path 补全为 https://host/path。
+func normalizeDownloadURL(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if strings.HasPrefix(u, "//") {
+		return "https:" + u
+	}
+	return u
+}
+
+// isAllowedPartNoHost 仅允许华为官方下载/支撑/CDN 主机使用 partNo 直链，阻断任意华为内网主机 SSRF。
+func isAllowedPartNoHost(host string) bool {
+	if allowedDownloadHosts[host] {
+		return true
+	}
+	for _, suffix := range []string{".huawei.com", ".huawei.cn", ".huawei.ru"} {
+		if !strings.HasSuffix(host, suffix) {
+			continue
+		}
+		prefix := strings.TrimSuffix(host, suffix)
+		if prefix == "download" || strings.HasPrefix(prefix, "download-") || strings.HasPrefix(prefix, "download.") ||
+			prefix == "support" || prefix == "info.support" || prefix == "houp" || strings.HasSuffix(prefix, ".houp") {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedOrPartNoDownloadURL 判断是否为受信任的华为 HTTPS 下载直链，或在华为官方下载域下携带 partNo 的 HTTPS 直链。
+func isAllowedOrPartNoDownloadURL(rawURL string) bool {
+	if IsAllowedDownloadURL(rawURL) {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return isAllowedPartNoHost(host) && hasPartNoQuery(rawURL)
+}
+
+// hasPartNoQuery 判断 URL 是否携带非空的 partNo 查询参数。
+func hasPartNoQuery(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	for k, values := range u.Query() {
+		if !strings.EqualFold(k, "partNo") {
+			continue
+		}
+		for _, v := range values {
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveDownloadDir 仅允许浏览器指定的目录位于默认下载根目录内，否则回退默认根目录。
+func resolveDownloadDir(baseDir, requested string) string {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(requested)
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return baseDir
+	}
+	return cleanTarget
 }
 
 func (h *Handler) getRootDir() string {
@@ -245,9 +429,22 @@ func (h *Handler) setLastDir(d string) {
 	h.dirMu.Unlock()
 }
 
-func extractTasks(msg WSMessage) []TaskDTO {
+// extractTasks 从消息中解析任务数组：标准协议取 message 中的 JSON 数组；
+// 仅当 message 为空时才回退到旧版 tasks/data/payload 字段。
+func extractTasks(msg WSMessage) ([]TaskDTO, bool) {
+	if msg.Message != "" {
+		var tasks []TaskDTO
+		if err := json.Unmarshal([]byte(msg.Message), &tasks); err != nil {
+			logger.Warn("解析浏览器接管任务数组失败", zap.Error(err))
+			return nil, false
+		}
+		if tasks == nil {
+			return []TaskDTO{}, true
+		}
+		return tasks, true
+	}
 	if len(msg.Tasks) > 0 {
-		return msg.Tasks
+		return msg.Tasks, true
 	}
 	for _, candidate := range []interface{}{msg.Data, msg.Payload} {
 		if candidate == nil {
@@ -258,13 +455,16 @@ func extractTasks(msg WSMessage) []TaskDTO {
 			continue
 		}
 		var list []TaskDTO
-		if err := json.Unmarshal(b, &list); err == nil && len(list) > 0 {
-			return list
+		if err := json.Unmarshal(b, &list); err == nil {
+			if list == nil {
+				list = []TaskDTO{}
+			}
+			return list, true
 		}
 		var single TaskDTO
 		if err := json.Unmarshal(b, &single); err == nil && (single.DownloadURL != "" || single.FileName != "") {
-			return []TaskDTO{single}
+			return []TaskDTO{single}, true
 		}
 	}
-	return nil
+	return []TaskDTO{}, true
 }

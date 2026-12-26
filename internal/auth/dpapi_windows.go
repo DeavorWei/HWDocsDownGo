@@ -8,6 +8,10 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 const (
@@ -48,7 +52,12 @@ func (b *dataBlob) toBytes() []byte {
 }
 
 // EncryptSecret 使用 Windows DPAPI (CurrentUser) 加密敏感凭据
-func EncryptSecret(plaintext string) (string, error) {
+func EncryptSecret(plaintext string) (result string, err error) {
+	defer func() {
+		if err != nil {
+			logger.Error("DPAPI 凭据加密失败", zap.Error(err))
+		}
+	}()
 	if plaintext == "" {
 		return "", nil
 	}
@@ -57,7 +66,7 @@ func EncryptSecret(plaintext string) (string, error) {
 	}
 	in := newBlob([]byte(plaintext))
 	var out dataBlob
-	r, _, err := procCryptProtectData.Call(
+	r, _, callErr := procCryptProtectData.Call(
 		uintptr(unsafe.Pointer(in)),
 		0,
 		0,
@@ -67,14 +76,19 @@ func EncryptSecret(plaintext string) (string, error) {
 		uintptr(unsafe.Pointer(&out)),
 	)
 	if r == 0 {
-		return "", fmt.Errorf("CryptProtectData 失败: %w", err)
+		return "", fmt.Errorf("CryptProtectData 失败: %w", callErr)
 	}
 	defer procLocalFree.Call(uintptr(unsafe.Pointer(out.pbData)))
 	return dpapiPrefix + base64.StdEncoding.EncodeToString(out.toBytes()), nil
 }
 
 // DecryptSecret 使用 Windows DPAPI 解密凭据（兼容未加密历史明文）
-func DecryptSecret(ciphertext string) (string, error) {
+func DecryptSecret(ciphertext string) (plain string, err error) {
+	defer func() {
+		if err != nil {
+			logger.Error("DPAPI 凭据解密失败", zap.Error(err))
+		}
+	}()
 	if ciphertext == "" {
 		return "", nil
 	}

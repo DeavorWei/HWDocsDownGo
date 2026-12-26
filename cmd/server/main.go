@@ -52,19 +52,38 @@ func (a browserTaskAdapter) HasDuplicateTask(fileName, downloadURL string) bool 
 }
 
 func main() {
+	defaultDataRoot := config.ResolveDataRootDir()
+	defaultDBPath := filepath.Join(defaultDataRoot, "hwdocs.db")
+	defaultLogDir := filepath.Join(defaultDataRoot, "logs")
 	port := flag.Int("port", 8088, "HTTP Server 监听端口")
-	dbPath := flag.String("db", filepath.Join(".", "HWDDGoData", "hwdocs.db"), "SQLite 数据库路径")
-	logDir := flag.String("log", filepath.Join(".", "HWDDGoData", "logs"), "日志保存目录")
+	dbPath := flag.String("db", defaultDBPath, "SQLite 数据库路径")
+	logDir := flag.String("log", defaultLogDir, "日志保存目录")
 	debug := flag.Bool("debug", false, "是否开启 Debug 调试日志")
 	noBrowser := flag.Bool("no-browser", false, "启动后不自动打开浏览器")
 	dlStart := flag.Bool("dl-start", false, "静默拉起模式（供浏览器 HWToolICSLite:// 协议调用）")
 	flag.Parse()
 
+	if strings.TrimSpace(*dbPath) == "" {
+		*dbPath = defaultDBPath
+	}
+	if strings.TrimSpace(*logDir) == "" {
+		*logDir = defaultLogDir
+	}
+
+	// 兼容官方 ICSLite 拉起方式：位置参数 ICSLiteDlStart 或 HWToolICSLite://...
+	// 官方注册表命令不使用 --dl-start，故在此统一识别。
+	for _, arg := range flag.Args() {
+		lower := strings.ToLower(strings.TrimSpace(arg))
+		if lower == "icslitedlstart" || strings.HasPrefix(lower, "hwtoolicslite:") {
+			*dlStart = true
+			break
+		}
+	}
+
 	if *dlStart {
 		*noBrowser = true
-		// 若已有实例正在监听主端口，则静默退出，由现有实例承接浏览器 WS 推送
-		probeAddr := fmt.Sprintf("127.0.0.1:%d", *port)
-		if conn, err := net.DialTimeout("tcp", probeAddr, 300*time.Millisecond); err == nil {
+		// 仅当已有实例真正在监听 51299 兼容端口时才静默退出，确保浏览器 WS 推送不会被吞掉
+		if conn, err := net.DialTimeout("tcp", browserdl.CompatDefaultAddr, 300*time.Millisecond); err == nil {
 			_ = conn.Close()
 			return
 		}

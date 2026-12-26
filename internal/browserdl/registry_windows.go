@@ -44,10 +44,19 @@ func RegisterProtocol() error {
 		return fmt.Errorf("创建注册表键失败: %w", err)
 	}
 	defer root.Close()
-	if err := root.SetStringValue("", "URL:HWToolICSLite Protocol"); err != nil {
+	if err := root.SetStringValue("", "URL:HWToolICSLite Launcher"); err != nil {
 		return err
 	}
 	if err := root.SetStringValue("URL Protocol", ""); err != nil {
+		return err
+	}
+
+	iconKey, _, err := registry.CreateKey(registry.CURRENT_USER, protocolKeyPath+`\DefaultIcon`, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("创建协议图标键失败: %w", err)
+	}
+	defer iconKey.Close()
+	if err := iconKey.SetStringValue("", fmt.Sprintf(`"%s",0`, exePath)); err != nil {
 		return err
 	}
 
@@ -64,5 +73,6 @@ func UnregisterProtocol() error {
 	_ = registry.DeleteKey(registry.CURRENT_USER, protocolKeyPath+`\shell\open\command`)
 	_ = registry.DeleteKey(registry.CURRENT_USER, protocolKeyPath+`\shell\open`)
 	_ = registry.DeleteKey(registry.CURRENT_USER, protocolKeyPath+`\shell`)
+	_ = registry.DeleteKey(registry.CURRENT_USER, protocolKeyPath+`\DefaultIcon`)
 	return registry.DeleteKey(registry.CURRENT_USER, protocolKeyPath)
 }

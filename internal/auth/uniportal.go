@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -25,10 +26,11 @@ import (
 )
 
 const (
-	UniportalLoginURLFmt = "https://uniportal.huawei.com/uniportal1/?wap=1&x_app_id=com.huawei.support.infocenter&lang=%s&redirect=https://consumer.huawei.com&v=26.2603.3&deviceId=%s"
+	UniportalLoginURLFmt = "https://uniportal.huawei.com/uniportal1/?wap=1&x_app_id=com.huawei.support.infocenter&lang=%s&redirect=https://consumer.huawei.com&v=%s&deviceId=%s"
 	DefaultTokenURL      = "https://support.huawei.com/icsliteweb/api/oauth2/token"
 	DefaultLogoutURL     = "https://support.huawei.com/icsliteweb/api/oauth2/cslogout"
 	AppVersion           = "26.2603.3"
+	ClientVersion        = "ICS Lite:26.2603.3"
 	MTokenTTL            = 360 * 24 * time.Hour
 	TokenTTL             = 25 * time.Minute
 	nonceTTL             = 10 * time.Minute
@@ -39,6 +41,7 @@ const (
 	settingSSOCookie = "auth_sso_cookie"
 	settingTokenExp  = "auth_token_exp"
 	settingUserInfo  = "auth_user_info"
+	settingDeviceID  = "auth_device_id"
 )
 
 var invalidMTokenCodes = map[string]bool{
@@ -46,6 +49,19 @@ var invalidMTokenCodes = map[string]bool{
 	"IDC-03-00018": true,
 	"IDC-03-00022": true,
 	"IDC-03-00056": true,
+}
+
+// virtualInterfaceKeywords 用于识别不应优先参与设备标识计算的虚拟网卡名称
+var virtualInterfaceKeywords = []string{
+	"vethernet",
+	"wsl",
+	"hyper-v",
+	"vmware",
+	"virtualbox",
+	"docker",
+	"tailscale",
+	"loopback",
+	"teredo",
 }
 
 // UserInfo 登录用户脱敏展示信息
@@ -125,17 +141,49 @@ func (a *UniportalAuth) SetHTTPClient(client *http.Client) {
 	a.mu.Unlock()
 }
 
-// GetDeviceID 获取本机稳定设备标识（首个可用网卡 MAC 或主机名 SHA-256）
+func isVirtualInterfaceName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, kw := range virtualInterfaceKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetDeviceID 获取本机稳定设备标识：汇总全部可用物理网卡 MAC（大写十六进制、无分隔符），
+// 仅在不存在物理网卡时回退到虚拟网卡，仍无可用网卡时使用主机名 SHA-256。
 func GetDeviceID() string {
 	ifaces, err := net.Interfaces()
 	if err == nil {
+		var physicalMACs, virtualMACs []string
 		for _, iface := range ifaces {
-			if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
 				continue
 			}
-			if len(iface.HardwareAddr) > 0 {
-				return strings.ToUpper(strings.ReplaceAll(iface.HardwareAddr.String(), ":", ""))
+			if len(iface.HardwareAddr) == 0 {
+				continue
 			}
+			mac := strings.ToUpper(strings.ReplaceAll(iface.HardwareAddr.String(), ":", ""))
+			if mac == "" {
+				continue
+			}
+			if isVirtualInterfaceName(iface.Name) {
+				virtualMACs = append(virtualMACs, mac)
+			} else {
+				physicalMACs = append(physicalMACs, mac)
+			}
+		}
+		macs := physicalMACs
+		if len(macs) == 0 {
+			macs = virtualMACs
+		}
+		if len(macs) > 0 {
+			joined := strings.Join(macs, "")
+			if len(joined) > 128 {
+				joined = joined[:120]
+			}
+			return joined
 		}
 	}
 	host, _ := os.Hostname()
@@ -143,15 +191,48 @@ func GetDeviceID() string {
 	return strings.ToUpper(hex.EncodeToString(sum[:8]))
 }
 
-// BuildLoginURL 构造官方 Uniportal 登录 URL
-func (a *UniportalAuth) BuildLoginURL(lang string) string {
+// GetLocalIPv4 返回本机首个非回环 IPv4 地址，无可用地址时返回空字符串
+func GetLocalIPv4() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, addr := range addrs {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		ip4 := ip.To4()
+		if ip4 == nil {
+			continue
+		}
+		if ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+			continue
+		}
+		return ip4.String()
+	}
+	return ""
+}
+
+func buildLoginURL(lang, deviceID string) string {
 	if lang != "en" {
 		lang = "zh"
 	}
+	return fmt.Sprintf(UniportalLoginURLFmt, url.QueryEscape(lang), url.QueryEscape(ClientVersion), url.QueryEscape(deviceID))
+}
+
+// BuildLoginURL 构造官方 Uniportal 登录 URL
+func (a *UniportalAuth) BuildLoginURL(lang string) string {
 	a.mu.RLock()
 	devID := a.deviceID
 	a.mu.RUnlock()
-	return fmt.Sprintf(UniportalLoginURLFmt, url.QueryEscape(lang), url.QueryEscape(devID))
+	return buildLoginURL(lang, devID)
 }
 
 // NewLoginNonce 生成一次性 32 字节 hex nonce
@@ -203,6 +284,12 @@ func (a *UniportalAuth) loadFromRepo() {
 			a.mtoken = dec
 		}
 	}
+	if a.mtoken != "" {
+		// 仅在存在 mtoken 时恢复绑定的 deviceId，避免网卡变化导致 mtoken 失效
+		if dev := strings.TrimSpace(a.repo.GetSetting(settingDeviceID, "")); dev != "" {
+			a.deviceID = dev
+		}
+	}
 	if s := a.repo.GetSetting(settingMTokenExp, ""); s != "" {
 		if unix, err := strconv.ParseInt(s, 10, 64); err == nil {
 			a.mtokenExp = time.Unix(unix, 0)
@@ -237,13 +324,17 @@ func (a *UniportalAuth) persistLocked() {
 			a.repo.SetSetting(k, "")
 			return
 		}
-		if enc, err := EncryptSecret(v); err == nil {
-			a.repo.SetSetting(k, enc)
+		enc, err := EncryptSecret(v)
+		if err != nil {
+			logger.Error("Uniportal 凭据加密失败，保留原有持久化值", zap.String("setting", k), zap.Error(err))
+			return
 		}
+		a.repo.SetSetting(k, enc)
 	}
 	setEnc(settingMToken, a.mtoken)
 	setEnc(settingSSOUUID, a.ssoUUID)
 	setEnc(settingSSOCookie, a.ssoCookie)
+	a.repo.SetSetting(settingDeviceID, a.deviceID)
 	if !a.mtokenExp.IsZero() {
 		a.repo.SetSetting(settingMTokenExp, strconv.FormatInt(a.mtokenExp.Unix(), 10))
 	} else {
@@ -259,24 +350,58 @@ func (a *UniportalAuth) persistLocked() {
 	}
 }
 
+// refreshOnDemand 在读取方发现短期凭据缺失/过期时按需触发一次续期。
+// RefreshIfNeeded 内部以 refreshLock 串行化并执行双重检查，故并发调用方会等待在途续期完成而非读到过期凭据。
+func (a *UniportalAuth) refreshOnDemand() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := a.RefreshIfNeeded(ctx); err != nil {
+		logger.Warn("Uniportal 短期令牌按需续期失败", zap.Error(err))
+	}
+}
+
 // GetSSOUUID 实现 crawler.AuthProvider
 func (a *UniportalAuth) GetSSOUUID() string {
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.ssoUUID == "" || (!a.tokenExp.IsZero() && time.Now().After(a.tokenExp)) {
+	uuid := a.ssoUUID
+	expired := !a.tokenExp.IsZero() && time.Now().After(a.tokenExp)
+	mtoken := a.mtoken
+	mtokenExp := a.mtokenExp
+	a.mu.RUnlock()
+
+	if (uuid == "" || expired) && mtoken != "" && (mtokenExp.IsZero() || time.Now().Before(mtokenExp)) {
+		a.refreshOnDemand()
+		a.mu.RLock()
+		uuid = a.ssoUUID
+		expired = !a.tokenExp.IsZero() && time.Now().After(a.tokenExp)
+		a.mu.RUnlock()
+	}
+	if uuid == "" || expired {
 		return ""
 	}
-	return a.ssoUUID
+	return uuid
 }
 
 // GetSSOCookie 实现 crawler.AuthProvider
 func (a *UniportalAuth) GetSSOCookie() string {
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.ssoCookie == "" || (!a.tokenExp.IsZero() && time.Now().After(a.tokenExp)) {
+	cookie := a.ssoCookie
+	expired := !a.tokenExp.IsZero() && time.Now().After(a.tokenExp)
+	mtoken := a.mtoken
+	mtokenExp := a.mtokenExp
+	a.mu.RUnlock()
+
+	if (cookie == "" || expired) && mtoken != "" && (mtokenExp.IsZero() || time.Now().Before(mtokenExp)) {
+		a.refreshOnDemand()
+		a.mu.RLock()
+		cookie = a.ssoCookie
+		expired = !a.tokenExp.IsZero() && time.Now().After(a.tokenExp)
+		a.mu.RUnlock()
+	}
+	if cookie == "" || expired {
 		return ""
 	}
-	return a.ssoCookie
+	return cookie
 }
 
 // GetStatus 返回脱敏登录状态
@@ -295,28 +420,35 @@ func (a *UniportalAuth) GetStatus() AuthStatus {
 		TokenExpiry: a.tokenExp,
 		MTokenExp:   a.mtokenExp,
 		DeviceID:    a.deviceID,
-		LoginURL:    fmt.Sprintf(UniportalLoginURLFmt, "zh", url.QueryEscape(a.deviceID)),
+		LoginURL:    buildLoginURL("zh", a.deviceID),
 	}
 }
 
+// tokenExchangeResp 对齐真实华为 OAuth2 token 响应：
+// {"code":0,"msg":"success","data":{"ssouuid":"...","token":{"token":{...},"userinfo":{...}}}}
 type tokenExchangeResp struct {
 	Code    interface{} `json:"code"`
+	Msg     string      `json:"msg"`
 	Message string      `json:"message"`
 	Data    struct {
 		SSOUUID string `json:"ssouuid"`
 		Token   struct {
-			UID            string `json:"uid"`
-			Hwssotinter3   string `json:"hwssotinter3"`
-			AuthMethod     string `json:"authmethod"`
-			HwssoUniportal string `json:"hwsso_uniportal"`
-			SUID           string `json:"suid"`
+			Token struct {
+				UID            string `json:"uid"`
+				Hwssotinter3   string `json:"hwssotinter3"`
+				AuthMethod     string `json:"authmethod"`
+				HwssoUniportal string `json:"hwsso_uniportal"`
+				SUID           string `json:"suid"`
+			} `json:"token"`
+			UserInfo struct {
+				UID            string `json:"uid"`
+				UUID           string `json:"uuid"`
+				TenantPublicID string `json:"tenantPublicId"`
+				DisplayNameCn  string `json:"displayNameCn"`
+				DisplayNameEn  string `json:"displayNameEn"`
+				Email          string `json:"email"`
+			} `json:"userinfo"`
 		} `json:"token"`
-		UserInfo struct {
-			UID      string `json:"uid"`
-			UserName string `json:"userName"`
-			Account  string `json:"account"`
-			Email    string `json:"email"`
-		} `json:"userinfo"`
 	} `json:"data"`
 }
 
@@ -331,11 +463,91 @@ func formatCode(v interface{}) string {
 	}
 }
 
-// ExchangeMToken 使用 Uniportal mtoken 交换 25min 有效期的 SSO Cookie 与 ssouuid
+// ParseIntoProgramPayload 解析 ICSLite 程序回调载荷：
+// 若为 Base64 编码的 JSON 且包含 mtoken/errorMsg，则返回其中的 mtoken 或错误；
+// 否则将输入视为用户手工录入的明文 mtoken 原样返回。
+func ParseIntoProgramPayload(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("mtoken 不能为空")
+	}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		decoded, err := enc.DecodeString(trimmed)
+		if err != nil || len(decoded) == 0 {
+			continue
+		}
+		var payload struct {
+			MToken   string `json:"mtoken"`
+			ErrorMsg string `json:"errorMsg"`
+		}
+		if err := json.Unmarshal(decoded, &payload); err != nil {
+			continue
+		}
+		hasMToken := payload.MToken != "" || bytes.Contains(decoded, []byte(`"mtoken"`))
+		hasError := payload.ErrorMsg != "" || bytes.Contains(decoded, []byte(`"errorMsg"`))
+		if !hasMToken && !hasError {
+			continue
+		}
+		// 对齐 ICSLite intoProgram：只要存在非空 mtoken 即优先采纳，仅在 mtoken 为空时按 errorMsg 报错
+		if strings.TrimSpace(payload.MToken) != "" {
+			return strings.TrimSpace(payload.MToken), nil
+		}
+		if hasError {
+			if strings.TrimSpace(payload.ErrorMsg) != "" {
+				return "", fmt.Errorf("%s", strings.TrimSpace(payload.ErrorMsg))
+			}
+			return "", fmt.Errorf("登录回调返回错误（errorMsg 为空）")
+		}
+		return "", fmt.Errorf("登录回调载荷中缺少 mtoken")
+	}
+	return trimmed, nil
+}
+
+func icsLiteUserAgent() string {
+	return fmt.Sprintf("ICS Lite / %s;Windows 11;zh;enterprise;icslite_verify_version", AppVersion)
+}
+
+// ExchangeMToken 使用 Uniportal mtoken 交换 25min 有效期的 SSO Cookie 与 ssouuid。
+// mtoken 可为手工录入明文，也可为 ICSLite 程序回调的 Base64 JSON 载荷。
 func (a *UniportalAuth) ExchangeMToken(ctx context.Context, mtoken string) error {
+	resolved, err := ParseIntoProgramPayload(mtoken)
+	if err != nil {
+		return err
+	}
+	if resolved == "" {
+		return fmt.Errorf("mtoken 不能为空")
+	}
+	// 与自动续期/按需续期串行化，避免并发交换互相覆盖短期凭据
+	a.refreshLock.Lock()
+	defer a.refreshLock.Unlock()
+	return a.exchangeToken(ctx, resolved, false)
+}
+
+// exchangeToken 执行 mtoken -> SSO token 交换。
+// isRefresh=false 为初次登录：在请求前即持久化 mtoken/mtokenExp/deviceID，
+// 防止网络瞬时失败丢失 mtoken；isRefresh=true 为续期：绝不改写/延长 mtokenExp。
+func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefresh bool) error {
 	mtoken = strings.TrimSpace(mtoken)
 	if mtoken == "" {
 		return fmt.Errorf("mtoken 不能为空")
+	}
+
+	if !isRefresh {
+		now := time.Now()
+		a.mu.Lock()
+		if a.deviceID == "" {
+			a.deviceID = GetDeviceID()
+		}
+		a.mtoken = mtoken
+		a.mtokenExp = now.Add(MTokenTTL)
+		a.persistLocked()
+		a.mu.Unlock()
 	}
 
 	a.mu.RLock()
@@ -344,22 +556,26 @@ func (a *UniportalAuth) ExchangeMToken(ctx context.Context, mtoken string) error
 	client := a.httpClient
 	a.mu.RUnlock()
 
-	payload, _ := json.Marshal(map[string]string{
+	payload, err := json.Marshal(map[string]string{
 		"mtoken":   mtoken,
 		"deviceId": devID,
-		"clientIp": "",
-		"version":  AppVersion,
+		"clientIp": GetLocalIPv4(),
+		"version":  ClientVersion,
 	})
-	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("构造 Token 请求体失败: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", fmt.Sprintf("ICS Lite / %s;Windows 11;zh;enterprise;icslite_verify_version", AppVersion))
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("User-Agent", icsLiteUserAgent())
 
 	logger.Debug("开始使用 mtoken 换取 Uniportal SSO Token",
 		zap.String("tokenUrl", tokenURL),
 		zap.String("deviceId", devID),
+		zap.Bool("isRefresh", isRefresh),
 	)
 	start := time.Now()
 	resp, err := client.Do(req)
@@ -383,18 +599,49 @@ func (a *UniportalAuth) ExchangeMToken(ctx context.Context, mtoken string) error
 	}
 
 	codeStr := formatCode(parsed.Code)
-	if invalidMTokenCodes[codeStr] {
-		logger.Warn("Uniportal mtoken 已失效，清空本地凭据", zap.String("code", codeStr), zap.String("message", parsed.Message))
-		a.clearCredentials()
-		return fmt.Errorf("登录态已失效 (%s)，请重新登录华为账号", codeStr)
-	}
-	if codeStr != "" && codeStr != "0" && codeStr != "200" && strings.ToLower(codeStr) != "success" && codeStr != "<nil>" {
-		logger.Warn("Uniportal Token 交换返回业务失败", zap.Int("status", resp.StatusCode), zap.String("code", codeStr), zap.String("message", parsed.Message))
-		return fmt.Errorf("换取 Token 失败 (code=%s): %s", codeStr, parsed.Message)
+	msg := strings.TrimSpace(parsed.Msg)
+	message := strings.TrimSpace(parsed.Message)
+	errorText := msg
+	if errorText == "" {
+		errorText = message
 	}
 
+	// mtoken 失效码可能出现在 code、msg 或 message 字段，命中后立即清空本地凭据
+	invalidCode := ""
+	for _, candidate := range []string{codeStr, msg, message} {
+		if invalidMTokenCodes[candidate] {
+			invalidCode = candidate
+			break
+		}
+	}
+	if invalidCode != "" {
+		logger.Warn("Uniportal mtoken 已失效，清空本地凭据",
+			zap.String("code", codeStr),
+			zap.String("msg", msg),
+			zap.String("message", message),
+		)
+		a.clearCredentials()
+		return fmt.Errorf("登录态已失效 (%s)，请重新登录华为账号", invalidCode)
+	}
+
+	// code == -1 或任意非成功 code（空/"0"/"200"/"success"/"<nil>" 以外）均视为业务失败
+	nonSuccess := codeStr != "" && codeStr != "0" && codeStr != "200" && strings.ToLower(codeStr) != "success" && codeStr != "<nil>"
+	if nonSuccess {
+		if errorText == "" {
+			errorText = "unknown error"
+		}
+		logger.Warn("Uniportal Token 交换返回业务失败",
+			zap.Int("status", resp.StatusCode),
+			zap.String("code", codeStr),
+			zap.String("msg", msg),
+			zap.String("message", message),
+		)
+		return fmt.Errorf("换取 Token 失败 (code=%s): %s", codeStr, errorText)
+	}
+
+	// 严格校验：必须存在至少一个真实 SSO Cookie 字段，绝不允许仅凭 ssouuid 判定登录成功
+	t := parsed.Data.Token.Token
 	var cookieParts []string
-	t := parsed.Data.Token
 	if t.UID != "" {
 		cookieParts = append(cookieParts, "uid="+t.UID)
 	}
@@ -410,39 +657,52 @@ func (a *UniportalAuth) ExchangeMToken(ctx context.Context, mtoken string) error
 	if t.SUID != "" {
 		cookieParts = append(cookieParts, "suid="+t.SUID)
 	}
-	if len(cookieParts) == 0 && parsed.Data.SSOUUID == "" {
+	if len(cookieParts) == 0 {
+		logger.Warn("Uniportal Token 响应缺少 data.token.token 中的 SSO Cookie 字段，拒绝登录",
+			zap.Bool("hasSSOUUID", parsed.Data.SSOUUID != ""),
+		)
 		return fmt.Errorf("Token 响应中未包含有效 SSO 凭据")
 	}
 
-	now := time.Now()
-	userName := parsed.Data.UserInfo.UserName
-	if userName == "" {
-		userName = parsed.Data.UserInfo.Account
-	}
-	uid := parsed.Data.UserInfo.UID
+	userInfo := parsed.Data.Token.UserInfo
+	uid := userInfo.UID
 	if uid == "" {
 		uid = t.UID
 	}
+	userName := userInfo.DisplayNameCn
+	if userName == "" {
+		userName = userInfo.DisplayNameEn
+	}
+	if userName == "" {
+		userName = userInfo.UID
+	}
+	if userName == "" {
+		userName = t.UID
+	}
 
+	now := time.Now()
 	a.mu.Lock()
-	a.mtoken = mtoken
-	a.mtokenExp = now.Add(MTokenTTL)
+	// 续期场景保持既有 mtoken/mtokenExp 不变，仅刷新短期 SSO 凭据
 	a.ssoUUID = parsed.Data.SSOUUID
 	a.ssoCookie = strings.Join(cookieParts, "; ")
 	a.tokenExp = now.Add(TokenTTL)
 	a.userInfo = UserInfo{
 		UID:      uid,
 		UserName: userName,
-		Email:    parsed.Data.UserInfo.Email,
+		Email:    userInfo.Email,
 	}
 	a.persistLocked()
 	a.mu.Unlock()
 
-	logger.Info("Uniportal OAuth2 登录成功", zap.String("uid", uid), zap.Bool("hasSsoUuid", parsed.Data.SSOUUID != ""))
+	logger.Info("Uniportal OAuth2 登录成功",
+		zap.String("uid", uid),
+		zap.Bool("hasSsoUuid", parsed.Data.SSOUUID != ""),
+		zap.Bool("isRefresh", isRefresh),
+	)
 	return nil
 }
 
-// RefreshIfNeeded 当短期 token 临近过期（2 分钟内）且 mtoken 有效时自动续期
+// RefreshIfNeeded 当短期 token 临近过期（2 分钟内）或 SSO 字段缺失且 mtoken 有效时自动续期
 func (a *UniportalAuth) RefreshIfNeeded(ctx context.Context) error {
 	a.refreshLock.Lock()
 	defer a.refreshLock.Unlock()
@@ -452,6 +712,7 @@ func (a *UniportalAuth) RefreshIfNeeded(ctx context.Context) error {
 	mtokenExp := a.mtokenExp
 	tokenExp := a.tokenExp
 	ssoCookie := a.ssoCookie
+	ssoUUID := a.ssoUUID
 	a.mu.RUnlock()
 
 	if mtoken == "" {
@@ -462,36 +723,66 @@ func (a *UniportalAuth) RefreshIfNeeded(ctx context.Context) error {
 		a.clearCredentials()
 		return fmt.Errorf("mtoken 已过期，请重新登录")
 	}
-	if ssoCookie != "" && !tokenExp.IsZero() && time.Until(tokenExp) > 2*time.Minute {
+	if ssoCookie != "" && ssoUUID != "" && !tokenExp.IsZero() && time.Until(tokenExp) > 2*time.Minute {
 		return nil
 	}
-	return a.ExchangeMToken(ctx, mtoken)
+	return a.exchangeToken(ctx, mtoken, true)
 }
 
-// Logout 调用官网注销并清空本地加密凭据
+// Logout 调用官网注销并清空本地加密凭据。
+// mtoken 为空或已过期时仅清理本地凭据，不发起网络请求。
 func (a *UniportalAuth) Logout(ctx context.Context) error {
+	// 与登录/续期串行化，避免注销完成后在途续期又写回短期凭据
+	a.refreshLock.Lock()
+	defer a.refreshLock.Unlock()
+
 	a.mu.RLock()
 	logoutURL := a.logoutURL
 	ssoUUID := a.ssoUUID
-	ssoCookie := a.ssoCookie
+	mtoken := a.mtoken
+	mtokenExp := a.mtokenExp
+	devID := a.deviceID
 	client := a.httpClient
 	a.mu.RUnlock()
 
-	if ssoUUID != "" || ssoCookie != "" {
-		req, err := http.NewRequestWithContext(ctx, "POST", logoutURL, nil)
-		if err == nil {
-			if ssoUUID != "" {
-				req.Header.Set("ssouuid", ssoUUID)
-			}
-			if ssoCookie != "" {
-				req.Header.Set("Cookie", ssoCookie)
-			}
-			if resp, doErr := client.Do(req); doErr == nil {
-				_ = resp.Body.Close()
-			}
+	now := time.Now()
+	mtokenValid := mtoken != "" && (mtokenExp.IsZero() || now.Before(mtokenExp))
+	if !mtokenValid {
+		a.clearCredentials()
+		logger.Info("Uniportal mtoken 为空或已过期，已清理本地凭据")
+		return nil
+	}
+
+	payload, err := json.Marshal(map[string]string{
+		"mtoken":   mtoken,
+		"deviceId": devID,
+		"clientIp": GetLocalIPv4(),
+		"version":  ClientVersion,
+		"ssouuid":  ssoUUID,
+	})
+	if err != nil {
+		logger.Warn("构造 Uniportal 注销请求体失败", zap.Error(err))
+	} else if req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, logoutURL, bytes.NewReader(payload)); reqErr != nil {
+		logger.Warn("构造 Uniportal 注销请求失败", zap.Error(reqErr))
+	} else {
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		req.Header.Set("User-Agent", icsLiteUserAgent())
+		// 注销请求绝不携带 Cookie/ssouuid 头部，凭据仅在 JSON body 中传递
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			logger.Warn("调用 Uniportal 注销接口失败", zap.Error(doErr))
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+			_ = resp.Body.Close()
 		}
 	}
+
 	a.clearCredentials()
+	newDeviceID := GetDeviceID()
+	a.mu.Lock()
+	a.deviceID = newDeviceID
+	a.persistLocked()
+	a.mu.Unlock()
 	logger.Info("Uniportal 已退出登录并清理本地凭据")
 	return nil
 }

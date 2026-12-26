@@ -5,13 +5,13 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +26,47 @@ import (
 	"hwdocsdown/internal/proxy"
 	"hwdocsdown/internal/store"
 )
+
+const (
+	defaultMaxDownloadRetries = 3
+	defaultRetryBackoff       = 1 * time.Second
+)
+
+// diskFreeBytesFunc 允许单元测试注入自定义磁盘剩余空间检测函数
+var diskFreeBytesFunc = GetDiskFreeBytes
+
+type downloadError struct {
+	msg              string
+	errCode          string
+	redirectURL      string
+	retryable        bool
+	transportErr     bool
+	rangeUnsupported bool
+	cleanupTemp      bool
+	cause            error
+}
+
+func (e *downloadError) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return "download error"
+}
+
+func (e *downloadError) Unwrap() error { return e.cause }
+
+func isTransportError(err error) bool {
+	var de *downloadError
+	return errors.As(err, &de) && de.transportErr
+}
+
+func isRangeUnsupportedError(err error) bool {
+	var de *downloadError
+	return errors.As(err, &de) && de.rangeUnsupported
+}
 
 type DownloadTaskRunner struct {
 	task              *store.DownloadTask
@@ -42,6 +83,8 @@ type DownloadTaskRunner struct {
 	suppressEvents    atomic.Bool
 	onProgress        func(event ProgressEvent)
 	downloadDir       string
+	maxRetries        int
+	retryBackoff      time.Duration
 }
 
 func NewTaskRunner(
@@ -53,15 +96,41 @@ func NewTaskRunner(
 ) *DownloadTaskRunner {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &DownloadTaskRunner{
-		task:        task,
-		repo:        repo,
-		docCrawler:  docCrawler,
-		smoother:    NewSpeedSmoother(20),
-		ctx:         ctx,
-		cancel:      cancel,
-		onProgress:  onProgress,
-		downloadDir: downloadDir,
+		task:         task,
+		repo:         repo,
+		docCrawler:   docCrawler,
+		smoother:     NewSpeedSmoother(20),
+		ctx:          ctx,
+		cancel:       cancel,
+		onProgress:   onProgress,
+		downloadDir:  downloadDir,
+		maxRetries:   defaultMaxDownloadRetries,
+		retryBackoff: defaultRetryBackoff,
 	}
+}
+
+// SetRetryPolicy 配置瞬态错误最大重试次数与退避间隔（便于测试调小退避时长）
+func (r *DownloadTaskRunner) SetRetryPolicy(maxRetries int, backoff time.Duration) {
+	if maxRetries >= 0 {
+		r.maxRetries = maxRetries
+	}
+	if backoff > 0 {
+		r.retryBackoff = backoff
+	}
+}
+
+func (r *DownloadTaskRunner) effectiveMaxRetries() int {
+	if r.maxRetries < 0 {
+		return 0
+	}
+	return r.maxRetries
+}
+
+func (r *DownloadTaskRunner) effectiveRetryBackoff() time.Duration {
+	if r.retryBackoff <= 0 {
+		return defaultRetryBackoff
+	}
+	return r.retryBackoff
 }
 
 // SetRuntimeExtras 注入动态 OAuth2、限速器、CPU 退避器及解压回调
@@ -103,15 +172,93 @@ func (r *DownloadTaskRunner) tlsConfigForURL(rawURL string) *tls.Config {
 	return &tls.Config{InsecureSkipVerify: true}
 }
 
-var probeClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		Proxy:               proxy.GlobalProxyFunc,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-		MaxIdleConns:        50,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     30 * time.Second,
-	},
+func isHuaweiCookieHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "huawei.com" || strings.HasSuffix(h, ".huawei.com") ||
+		h == "huawei.cn" || strings.HasSuffix(h, ".huawei.cn") ||
+		h == "huawei.ru" || strings.HasSuffix(h, ".huawei.ru")
+}
+
+func (r *DownloadTaskRunner) isHTMLDocumentAllowed() bool {
+	if strings.EqualFold(strings.TrimSpace(r.task.SourceType), "main_html") {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(r.task.FileName)))
+	if ext == ".html" || ext == ".htm" {
+		return true
+	}
+	docType := strings.ToLower(strings.TrimSpace(r.task.DocType))
+	return docType == "html" || docType == "htm" || docType == "main_html"
+}
+
+func (r *DownloadTaskRunner) shouldAdoptHeaderFileName() bool {
+	cur := strings.TrimSpace(r.task.FileName)
+	if cur == "" || filepath.Ext(cur) == "" {
+		return true
+	}
+	if strings.HasPrefix(r.task.DocNID, "URL_") || strings.HasPrefix(cur, "URL_") {
+		return true
+	}
+	return false
+}
+
+func (r *DownloadTaskRunner) adoptFileNameForFinalPath(finalPath, headerFileName string) string {
+	hdrName := strings.TrimSpace(headerFileName)
+	if hdrName == "" || !r.shouldAdoptHeaderFileName() {
+		return finalPath
+	}
+	adopted := sanitizeFileName(hdrName)
+	if adopted == "" || adopted == r.task.FileName {
+		return finalPath
+	}
+	newFinal := filepath.Join(filepath.Dir(finalPath), fmt.Sprintf("[%s]%s", r.task.DocNID, adopted))
+	r.task.FileName = adopted
+	r.task.SavePath = newFinal
+	return newFinal
+}
+
+func (r *DownloadTaskRunner) checkDiskSpace(dir string, neededBytes int64) error {
+	if neededBytes <= 0 {
+		return nil
+	}
+	freeBytes, err := diskFreeBytesFunc(dir)
+	if err != nil || freeBytes == 0 {
+		return nil
+	}
+	if freeBytes < uint64(neededBytes) {
+		needMB := (neededBytes + 1024*1024 - 1) / (1024 * 1024)
+		freeMB := freeBytes / (1024 * 1024)
+		return &downloadError{
+			msg:     fmt.Sprintf("磁盘剩余空间不足（至少需要 %d MB，当前可用 %d MB）", needMB, freeMB),
+			errCode: "01",
+		}
+	}
+	return nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (r *DownloadTaskRunner) persistFallbackURL(fbURL string) {
+	r.task.DownloadURL = fbURL
+	r.task.Status = int(StatusDownloading)
+	r.task.ErrorMsg = ""
+	r.task.ErrorCode = ""
+	r.task.RedirectURL = ""
+	if r.repo != nil {
+		_ = r.repo.CreateDownloadTask(r.task)
+	}
 }
 
 func (r *DownloadTaskRunner) Run() error {
@@ -141,7 +288,7 @@ func (r *DownloadTaskRunner) Run() error {
 	// 确保合法的文件名
 	fileName = sanitizeFileName(fileName)
 
-	// 【关键修复】：保存路径使用 [NID]文件名 隔离，杜绝不同产品同名手册覆写删除先前文件
+	// 保存路径使用 [NID]文件名 隔离，杜绝不同产品同名手册覆写删除先前文件
 	targetDir := r.downloadDir
 	if customDir := strings.TrimSpace(r.task.DownloadDir); customDir != "" {
 		cleanBase := filepath.Clean(r.downloadDir)
@@ -160,11 +307,13 @@ func (r *DownloadTaskRunner) Run() error {
 	_ = r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, r.task.Progress, r.task.SpeedKBps, r.task.Status, r.task.ErrorMsg, finalPath, fileName)
 
 	// 检查并清理已有伪 HTML 登录网页文件或 0 字节损坏文件
-	if _, statErr := os.Stat(finalPath); statErr == nil {
-		if isBad, reason := isFileCorruptedOrAuthHtml(finalPath); isBad {
-			logger.Warn("检测到历史伪 HTML 登录文件，已自动清理", zap.String("finalPath", finalPath), zap.String("reason", reason))
-			_ = os.Remove(finalPath)
-			r.repo.UpdateDocDownloaded(r.task.DocNID, 0, "")
+	if !r.isHTMLDocumentAllowed() {
+		if _, statErr := os.Stat(finalPath); statErr == nil {
+			if isBad, reason := isFileCorruptedOrAuthHtml(finalPath); isBad {
+				logger.Warn("检测到历史伪 HTML 登录文件，已自动清理", zap.String("finalPath", finalPath), zap.String("reason", reason))
+				_ = os.Remove(finalPath)
+				r.repo.UpdateDocDownloaded(r.task.DocNID, 0, "")
+			}
 		}
 	}
 
@@ -180,14 +329,39 @@ func (r *DownloadTaskRunner) Run() error {
 
 	// 3. 若线程数大于 1，探测服务器是否支持 Range 分片并发
 	if fileThreads > 1 {
-		totalBytes, supportsRange := r.probeRangeSupport(downloadURL)
+		totalBytes, supportsRange, probeMeta, probeTransportErr := r.probeRangeSupport(downloadURL)
+		if probeMeta.SHA256 != "" && strings.TrimSpace(r.task.SHA256) == "" {
+			r.task.SHA256 = probeMeta.SHA256
+			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+		}
+		if probeMeta.FileName != "" {
+			newFinal := r.adoptFileNameForFinalPath(finalPath, probeMeta.FileName)
+			if newFinal != finalPath {
+				finalPath = newFinal
+				tempPath = finalPath + ".tmp"
+				_ = r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, r.task.Progress, r.task.SpeedKBps, r.task.Status, r.task.ErrorMsg, finalPath, r.task.FileName)
+			}
+		}
 		logger.Debug("完成下载源 Range 分片探测",
 			zap.String("taskId", r.task.ID),
 			zap.String("docName", r.task.DocName),
 			zap.Bool("supportsRange", supportsRange),
 			zap.Int64("totalBytes", totalBytes),
+			zap.Bool("probeTransportErr", probeTransportErr),
 			zap.Int("configThreads", fileThreads),
 		)
+
+		// 仅在 HOUP 节点发生传输层 IO 错误时回退官网下载直链并持久化 URL
+		if probeTransportErr && r.ctx.Err() == nil && ClassifyDownloadSource(downloadURL, "") == "houp" {
+			if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
+				logger.Warn("HOUP 节点探测发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
+				_ = os.Remove(tempPath)
+				RemoveChunkState(tempPath)
+				r.persistFallbackURL(fbURL)
+				return r.downloadSingleThread(fbURL, tempPath, finalPath)
+			}
+		}
+
 		if supportsRange && totalBytes >= int64(fileThreads)*64*1024 {
 			logger.Info("启动单文件多线程加速下载",
 				zap.String("taskId", r.task.ID),
@@ -196,10 +370,22 @@ func (r *DownloadTaskRunner) Run() error {
 				zap.Int64("totalBytes", totalBytes),
 			)
 			err := r.downloadMultiThread(downloadURL, tempPath, finalPath, totalBytes, fileThreads)
-			if err != nil && r.ctx.Err() == nil && ClassifyDownloadSource(downloadURL, "") == "houp" {
-				if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
-					logger.Warn("HOUP 节点下载失败，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
-					return r.downloadSingleThread(fbURL, tempPath, finalPath)
+			if err != nil && r.ctx.Err() == nil {
+				if isRangeUnsupportedError(err) {
+					logger.Warn("服务器分片响应不满足 Range 协议，自动回退单流下载", zap.String("taskId", r.task.ID), zap.Error(err))
+					r.task.Status = int(StatusDownloading)
+					r.task.ErrorMsg = ""
+					r.task.ErrorCode = ""
+					err = r.downloadSingleThread(downloadURL, tempPath, finalPath)
+				}
+				if err != nil && r.ctx.Err() == nil && isTransportError(err) && ClassifyDownloadSource(downloadURL, "") == "houp" {
+					if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
+						logger.Warn("HOUP 节点下载发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
+						_ = os.Remove(tempPath)
+						RemoveChunkState(tempPath)
+						r.persistFallbackURL(fbURL)
+						return r.downloadSingleThread(fbURL, tempPath, finalPath)
+					}
 				}
 			}
 			return err
@@ -212,11 +398,14 @@ func (r *DownloadTaskRunner) Run() error {
 		zap.String("sourceType", r.task.SourceType),
 	)
 
-	// 4. 默认或单线程下载（HOUP 节点网络错误自动回退官网下载链接）
+	// 4. 默认或单线程下载（仅当 HOUP 节点发生传输层 IO 错误时自动回退官网下载链接）
 	err := r.downloadSingleThread(downloadURL, tempPath, finalPath)
-	if err != nil && r.ctx.Err() == nil && ClassifyDownloadSource(downloadURL, "") == "houp" {
+	if err != nil && r.ctx.Err() == nil && isTransportError(err) && ClassifyDownloadSource(downloadURL, "") == "houp" {
 		if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
-			logger.Warn("HOUP 节点下载失败，自动回退官网下载直链", zap.String("fallback", fbURL))
+			logger.Warn("HOUP 节点下载发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
+			_ = os.Remove(tempPath)
+			RemoveChunkState(tempPath)
+			r.persistFallbackURL(fbURL)
 			return r.downloadSingleThread(fbURL, tempPath, finalPath)
 		}
 	}
@@ -225,9 +414,16 @@ func (r *DownloadTaskRunner) Run() error {
 
 func (r *DownloadTaskRunner) applyHeaders(req *http.Request) {
 	cfg := config.GetConfig()
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
-	req.Header.Set("Referer", fmt.Sprintf("https://support.huawei.com/enterprise/zh/doc/%s", r.task.DocNID))
-	cookieParts := []string{"supportelang=zh; lang=zh; support_last_vist=enterprise; browsehappy=browsehappy"}
+	req.Header.Del("Referer")
+	req.Header.Del("Cookie")
+	req.Header.Del("ssouuid")
+	req.Header.Set("User-Agent", crawler.BuildICSLiteUserAgent("zh", "enterprise"))
+
+	if req.URL == nil || !isHuaweiCookieHost(req.URL.Hostname()) {
+		return
+	}
+
+	var cookieParts []string
 	if r.authProvider != nil {
 		if ssoCookie := strings.TrimSpace(r.authProvider.GetSSOCookie()); ssoCookie != "" {
 			cookieParts = append(cookieParts, ssoCookie)
@@ -244,7 +440,25 @@ func (r *DownloadTaskRunner) applyHeaders(req *http.Request) {
 			cookieParts = append(cookieParts, cleaned)
 		}
 	}
-	req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
+	if len(cookieParts) > 0 {
+		req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
+	}
+}
+
+func sanitizeRedirectRequest(req *http.Request, reapply func(*http.Request)) {
+	// Go net/http 在重定向时会自动添加 Referer 并复制自定义头（如 ssouuid），
+	// 必须清除 Referer 并按新目标域名/路径重新约束 Cookie 与 ssouuid。
+	req.Header.Del("Referer")
+	if reapply != nil {
+		reapply(req)
+		return
+	}
+	if req.URL == nil || !isHuaweiCookieHost(req.URL.Hostname()) {
+		req.Header.Del("Cookie")
+		req.Header.Del("ssouuid")
+	} else if !strings.Contains(req.URL.Path, "/icsliteweb/") {
+		req.Header.Del("ssouuid")
+	}
 }
 
 func newDownloadHttpClient(timeout time.Duration, maxIdleConns int) *http.Client {
@@ -257,6 +471,10 @@ func newDownloadHttpClientWithTrace(timeout time.Duration, maxIdleConns int) (*h
 }
 
 func newDownloadHttpClientWithTraceTLS(timeout time.Duration, maxIdleConns int, tlsCfg *tls.Config) (*http.Client, *[]http.Header) {
+	return newDownloadHttpClientWithTraceTLSReapply(timeout, maxIdleConns, tlsCfg, nil)
+}
+
+func newDownloadHttpClientWithTraceTLSReapply(timeout time.Duration, maxIdleConns int, tlsCfg *tls.Config, reapply func(*http.Request)) (*http.Client, *[]http.Header) {
 	if tlsCfg == nil {
 		tlsCfg = &tls.Config{InsecureSkipVerify: true}
 	}
@@ -284,6 +502,7 @@ func newDownloadHttpClientWithTraceTLS(timeout time.Duration, maxIdleConns int, 
 			if len(via) >= 10 {
 				return fmt.Errorf("stopped after 10 redirects")
 			}
+			sanitizeRedirectRequest(req, reapply)
 			return nil
 		},
 		Transport: &http.Transport{
@@ -317,53 +536,106 @@ func verifyFileSHA256(filePath, expectedHex string) (string, bool, error) {
 }
 
 func isHtmlOrAuthPage(resp *http.Response, firstBuf []byte) (bool, string) {
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(ct, "text/html") {
-		return true, "返回内容为网页 (text/html)"
+	return isHtmlOrAuthPageAtOffset(resp, firstBuf, true)
+}
+
+func isHtmlOrAuthPageAtOffset(resp *http.Response, firstBuf []byte, isOffsetZero bool) (bool, string) {
+	if resp != nil {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "text/html") {
+			return true, "返回内容为网页 (text/html)"
+		}
 	}
-	bodySnippet := strings.ToLower(string(firstBuf))
+	if len(firstBuf) == 0 {
+		return false, ""
+	}
+	limit := len(firstBuf)
+	if limit > 4096 {
+		limit = 4096
+	}
+	bodySnippet := strings.ToLower(string(firstBuf[:limit]))
 	if strings.Contains(bodySnippet, "<!doctype html") ||
 		strings.Contains(bodySnippet, "<html") ||
-		strings.Contains(bodySnippet, "uniportal") ||
-		strings.Contains(bodySnippet, "login") {
+		strings.Contains(bodySnippet, "uniportal") {
 		return true, "检测到统一认证登录页面内容"
+	}
+	if strings.Contains(bodySnippet, "login") {
+		if isOffsetZero || strings.Contains(bodySnippet, "<head") || strings.Contains(bodySnippet, "<body") || strings.Contains(bodySnippet, "<form") || strings.Contains(bodySnippet, "<title") {
+			return true, "检测到统一认证登录页面内容"
+		}
 	}
 	return false, ""
 }
 
-// probeRangeSupport 探测目标服务器是否支持 Range 分片及获取文件真实总大小 (复用连接池)
-func (r *DownloadTaskRunner) probeRangeSupport(downloadURL string) (int64, bool) {
-	req, err := http.NewRequestWithContext(r.ctx, "GET", downloadURL, nil)
-	if err != nil {
-		return 0, false
+func (r *DownloadTaskRunner) checkHTMLResponse(resp *http.Response, firstBuf []byte, isOffsetZero bool) (bool, string) {
+	if r.isHTMLDocumentAllowed() {
+		return false, ""
 	}
-	r.applyHeaders(req)
-	req.Header.Set("Range", "bytes=0-0")
+	return isHtmlOrAuthPageAtOffset(resp, firstBuf, isOffsetZero)
+}
 
-	client := newDownloadHttpClient(10*time.Second, 10)
-	resp, err := client.Do(req)
+// probeRangeSupport 探测目标服务器是否支持 Range 分片及获取文件真实总大小（携带目标域名 mTLS 配置，优先 HEAD 再回退 GET Range=0-0）
+func (r *DownloadTaskRunner) probeRangeSupport(downloadURL string) (totalBytes int64, supportsRange bool, hdrMeta DownloadHeaderMeta, isTransportErr bool) {
+	tlsCfg := r.tlsConfigForURL(downloadURL)
+
+	// 1. 优先尝试 HEAD（30s 超时）
+	headReq, err := http.NewRequestWithContext(r.ctx, http.MethodHead, downloadURL, nil)
+	if err == nil {
+		r.applyHeaders(headReq)
+		headClient, headRedirects := newDownloadHttpClientWithTraceTLSReapply(30*time.Second, 10, tlsCfg, r.applyHeaders)
+		headResp, headErr := headClient.Do(headReq)
+		if headErr == nil {
+			headMeta := ExtractDownloadHeaders(headResp, *headRedirects)
+			_, _ = io.Copy(io.Discard, io.LimitReader(headResp.Body, 4096))
+			headResp.Body.Close()
+
+			if headMeta.ErrInfo.HasExplicitErrCode || headResp.StatusCode == http.StatusUnauthorized || headResp.StatusCode == http.StatusForbidden {
+				return 0, false, headMeta, false
+			}
+			if headResp.StatusCode == http.StatusOK && headMeta.SupportsRange && headMeta.TotalSize > 0 {
+				return headMeta.TotalSize, true, headMeta, false
+			}
+			hdrMeta = headMeta
+		} else if r.ctx.Err() == nil && !strings.Contains(headErr.Error(), "AUTH_REQUIRED") {
+			// HEAD 网络错误时继续回退尝试一次 GET Range=0-0，若同样发生传输错误则返回 isTransportErr=true
+			isTransportErr = true
+		} else {
+			return 0, false, DownloadHeaderMeta{}, false
+		}
+	}
+
+	// 2. 回退 GET Range: bytes=0-0（30s 超时，沿用同一 TLS 配置）
+	getReq, err := http.NewRequestWithContext(r.ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return 0, false
+		return 0, false, hdrMeta, false
+	}
+	r.applyHeaders(getReq)
+	getReq.Header.Set("Range", "bytes=0-0")
+
+	getClient, getRedirects := newDownloadHttpClientWithTraceTLSReapply(30*time.Second, 10, tlsCfg, r.applyHeaders)
+	resp, err := getClient.Do(getReq)
+	if err != nil {
+		if r.ctx.Err() != nil || strings.Contains(err.Error(), "AUTH_REQUIRED") {
+			return 0, false, hdrMeta, false
+		}
+		return 0, false, hdrMeta, true
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
+	getMeta := ExtractDownloadHeaders(resp, *getRedirects)
+	if getMeta.FileName == "" && hdrMeta.FileName != "" {
+		getMeta.FileName = hdrMeta.FileName
+	}
+	if getMeta.SHA256 == "" && hdrMeta.SHA256 != "" {
+		getMeta.SHA256 = hdrMeta.SHA256
+	}
 	if resp.StatusCode == http.StatusPartialContent {
-		cr := resp.Header.Get("Content-Range")
-		// Content-Range: bytes 0-0/12345678
-		if cr != "" {
-			re := regexp.MustCompile(`/(\d+)`)
-			matches := re.FindStringSubmatch(cr)
-			if len(matches) > 1 {
-				if total, err := strconv.ParseInt(matches[1], 10, 64); err == nil && total > 0 {
-					return total, true
-				}
-			}
-		}
-		if resp.ContentLength > 0 {
-			return resp.ContentLength, true
+		if start, end, total, ok := ParseContentRange(resp.Header.Get("Content-Range")); ok && start == 0 && end == 0 && total > 0 {
+			return total, true, getMeta, false
 		}
 	}
-	return 0, false
+	return getMeta.TotalSize, false, getMeta, false
 }
 
 // downloadMultiThread 单文件多线程（1-32）分片并发下载
@@ -373,6 +645,16 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	// 加载或初始化分片断点续传状态 (.info 原子持久化)
 	chunkState := LoadChunkState(tempPath, downloadURL, totalBytes)
 	if chunkState == nil {
+		// 预分配前先校验目标磁盘可用空间
+		if diskErr := r.checkDiskSpace(filepath.Dir(tempPath), totalBytes); diskErr != nil {
+			var de *downloadError
+			if errors.As(diskErr, &de) && de.errCode != "" {
+				r.task.ErrorCode = de.errCode
+				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, r.task.VerifyStatus)
+			}
+			r.fail(diskErr.Error())
+			return diskErr
+		}
 		// 预先创建并调整临时文件大小
 		file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_RDWR, 0644)
 		if err != nil {
@@ -381,6 +663,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		}
 		if err := file.Truncate(totalBytes); err != nil {
 			file.Close()
+			_ = os.Remove(tempPath)
 			r.fail(fmt.Sprintf("预分配文件空间失败: %v", err))
 			return err
 		}
@@ -454,24 +737,25 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	defer sharedTransport.CloseIdleConnections()
 
 	var diagMu sync.Mutex
-	var diagErrCode, diagRedirectURL, diagSHA256 string
+	var diagErrCode, diagRedirectURL, diagSHA256, diagFileName string
 	var needCleanupTemp atomic.Bool
 	workerSem := make(chan struct{}, numThreads)
+	maxRetries := r.effectiveMaxRetries()
+	retryBackoff := r.effectiveRetryBackoff()
 
 	for i := range chunkState.Chunks {
 		ch := chunkState.Chunks[i]
-		if ch.Done {
+		expectedLen := ch.End - ch.Start + 1
+		if ch.Done && ch.Downloaded == expectedLen {
 			continue
 		}
-		startByte := ch.Start + ch.Downloaded
-		endByte := ch.End
-		if startByte > endByte {
-			chunkState.UpdateChunkProgress(ch.Index, ch.End-ch.Start+1, true)
+		if ch.Downloaded >= expectedLen {
+			chunkState.UpdateChunkProgress(ch.Index, expectedLen, true)
 			continue
 		}
 
 		wg.Add(1)
-		go func(chunkIdx int, origStart, origEnd, start, already int64) {
+		go func(chunkIdx int, origStart, origEnd, already int64) {
 			defer wg.Done()
 			select {
 			case workerSem <- struct{}{}:
@@ -483,7 +767,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 			f, openErr := os.OpenFile(tempPath, os.O_WRONLY, 0644)
 			if openErr != nil {
 				select {
-				case errChan <- fmt.Errorf("分片 %d 打开文件失败: %w", chunkIdx, openErr):
+				case errChan <- &downloadError{msg: fmt.Sprintf("分片 %d 打开文件失败: %v", chunkIdx, openErr), cause: openErr}:
 				default:
 				}
 				cancel()
@@ -491,177 +775,397 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 			}
 			defer f.Close()
 
-			var redirectHeaders []http.Header
-			var rMu sync.Mutex
-			chunkClient := &http.Client{
-				Timeout:   0,
-				Transport: sharedTransport,
-				CheckRedirect: func(req *http.Request, via []*http.Request) error {
-					if req.Response != nil {
-						hdrCopy := req.Response.Header.Clone()
-						rMu.Lock()
-						redirectHeaders = append(redirectHeaders, hdrCopy)
-						rMu.Unlock()
-						if strings.TrimSpace(req.Response.Header.Get("ErrCode")) != "" {
-							return http.ErrUseLastResponse
-						}
-					}
-					urlStr := req.URL.String()
-					if strings.Contains(req.URL.Host, "uniportal") ||
-						strings.Contains(req.URL.Path, "login") ||
-						strings.Contains(urlStr, "uniportal") ||
-						(strings.Contains(urlStr, "redirect") && strings.Contains(urlStr, "login")) {
-						return fmt.Errorf("AUTH_REQUIRED: 目标直链重定向至华为统一身份认证登录页 (%s)", urlStr)
-					}
-					if len(via) >= 10 {
-						return fmt.Errorf("stopped after 10 redirects")
-					}
-					return nil
-				},
-			}
-
-			req, reqErr := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
-			if reqErr != nil {
-				select {
-				case errChan <- reqErr:
-				default:
-				}
-				cancel()
-				return
-			}
-			r.applyHeaders(req)
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, origEnd))
-
-			resp, doErr := chunkClient.Do(req)
-			if doErr != nil {
-				if ctx.Err() == nil {
-					if strings.Contains(doErr.Error(), "AUTH_REQUIRED") {
-						needCleanupTemp.Store(true)
-						select {
-						case errChan <- fmt.Errorf("该文档需要华为账号登录权限 (请录入有效 Cookie)"):
-						default:
-						}
-					} else {
-						select {
-						case errChan <- fmt.Errorf("分片 %d 下载网络错误: %w", chunkIdx, doErr):
-						default:
-						}
-					}
-					cancel()
-				}
-				return
-			}
-			defer resp.Body.Close()
-
-			rMu.Lock()
-			hdrsSnapshot := append([]http.Header(nil), redirectHeaders...)
-			rMu.Unlock()
-			hdrMeta := ExtractDownloadHeaders(resp, hdrsSnapshot)
-			if hdrMeta.SHA256 != "" {
-				diagMu.Lock()
-				if diagSHA256 == "" {
-					diagSHA256 = hdrMeta.SHA256
-				}
-				diagMu.Unlock()
-			}
-			if hdrMeta.ErrInfo.ErrCode != "" {
-				needCleanupTemp.Store(true)
-				diagMu.Lock()
-				if diagErrCode == "" {
-					diagErrCode = hdrMeta.ErrInfo.ErrCode
-					diagRedirectURL = hdrMeta.ErrInfo.RedirectURL
-				}
-				diagMu.Unlock()
-				select {
-				case errChan <- fmt.Errorf("%s (code=%s)", hdrMeta.ErrInfo.Message, hdrMeta.ErrInfo.ErrCode):
-				default:
-				}
-				cancel()
-				return
-			}
-
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-				needCleanupTemp.Store(true)
-				diagMu.Lock()
-				if diagErrCode == "" {
-					diagErrCode = strconv.Itoa(resp.StatusCode)
-				}
-				diagMu.Unlock()
-				select {
-				case errChan <- fmt.Errorf("该文档需要华为账号登录权限 (HTTP %d，请录入有效 Cookie)", resp.StatusCode):
-				default:
-				}
-				cancel()
-				return
-			}
-
-			if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-				select {
-				case errChan <- fmt.Errorf("分片 %d HTTP 响应错误: %d", chunkIdx, resp.StatusCode):
-				default:
-				}
-				cancel()
-				return
-			}
-
-			buf := make([]byte, 64*1024)
-			currentOffset := start
+			expectedChunkLen := origEnd - origStart + 1
 			chunkDownloaded := already
+			buf := make([]byte, 64*1024)
 
-			for {
-				select {
-				case <-ctx.Done():
-					chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
-					return
-				default:
-				}
-				if r.cpuMonitor != nil {
-					if err := r.cpuMonitor.WaitIfThrottled(ctx); err != nil {
+			for attempt := 0; attempt <= maxRetries; attempt++ {
+				if attempt > 0 {
+					if sleepErr := sleepWithContext(ctx, retryBackoff*time.Duration(attempt)); sleepErr != nil {
 						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
 						return
 					}
 				}
 
-				n, rErr := resp.Body.Read(buf)
-				if n > 0 {
-					if r.rateLimiter != nil {
-						if err := r.rateLimiter.Wait(ctx, n); err != nil {
-							chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
-							return
+				curStart := origStart + chunkDownloaded
+				if curStart > origEnd {
+					chunkState.UpdateChunkProgress(chunkIdx, expectedChunkLen, true)
+					_ = chunkState.SaveAtomic(tempPath)
+					return
+				}
+
+				var redirectHeaders []http.Header
+				var rMu sync.Mutex
+				chunkClient := &http.Client{
+					Timeout:   0,
+					Transport: sharedTransport,
+					CheckRedirect: func(req *http.Request, via []*http.Request) error {
+						if req.Response != nil {
+							hdrCopy := req.Response.Header.Clone()
+							rMu.Lock()
+							redirectHeaders = append(redirectHeaders, hdrCopy)
+							rMu.Unlock()
+							if strings.TrimSpace(req.Response.Header.Get("ErrCode")) != "" {
+								return http.ErrUseLastResponse
+							}
 						}
+						urlStr := req.URL.String()
+						if strings.Contains(req.URL.Host, "uniportal") ||
+							strings.Contains(req.URL.Path, "login") ||
+							strings.Contains(urlStr, "uniportal") ||
+							(strings.Contains(urlStr, "redirect") && strings.Contains(urlStr, "login")) {
+							return fmt.Errorf("AUTH_REQUIRED: 目标直链重定向至华为统一身份认证登录页 (%s)", urlStr)
+						}
+						if len(via) >= 10 {
+							return fmt.Errorf("stopped after 10 redirects")
+						}
+						sanitizeRedirectRequest(req, r.applyHeaders)
+						return nil
+					},
+				}
+
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+				if reqErr != nil {
+					select {
+					case errChan <- &downloadError{msg: reqErr.Error(), cause: reqErr}:
+					default:
 					}
-					if _, wErr := f.WriteAt(buf[:n], currentOffset); wErr != nil {
+					cancel()
+					return
+				}
+				r.applyHeaders(req)
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", curStart, origEnd))
+
+				resp, doErr := chunkClient.Do(req)
+				if doErr != nil {
+					if ctx.Err() != nil {
+						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+						return
+					}
+					if strings.Contains(doErr.Error(), "AUTH_REQUIRED") {
+						needCleanupTemp.Store(true)
 						select {
-						case errChan <- fmt.Errorf("分片 %d 写入错误: %w", chunkIdx, wErr):
+						case errChan <- &downloadError{msg: "该文档需要华为账号登录权限 (请录入有效 Cookie)", errCode: "401", cleanupTemp: true, cause: doErr}:
 						default:
 						}
 						cancel()
 						return
 					}
-					currentOffset += int64(n)
-					chunkDownloaded += int64(n)
-					atomic.AddInt64(&downloadedBytes, int64(n))
-					chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+					if attempt < maxRetries {
+						logger.Warn("分片请求网络异常，准备重试",
+							zap.String("taskId", r.task.ID),
+							zap.Int("chunk", chunkIdx),
+							zap.Int("attempt", attempt+1),
+							zap.Error(doErr),
+						)
+						continue
+					}
+					select {
+					case errChan <- &downloadError{msg: fmt.Sprintf("分片 %d 下载网络错误: %v", chunkIdx, doErr), errCode: "99", transportErr: true, cause: doErr}:
+					default:
+					}
+					cancel()
+					return
 				}
 
-				if rErr != nil {
-					if rErr == io.EOF {
-						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, true)
-						_ = chunkState.SaveAtomic(tempPath)
-						break
+				rMu.Lock()
+				hdrsSnapshot := append([]http.Header(nil), redirectHeaders...)
+				rMu.Unlock()
+				hdrMeta := ExtractDownloadHeaders(resp, hdrsSnapshot)
+				diagMu.Lock()
+				if hdrMeta.SHA256 != "" && diagSHA256 == "" {
+					diagSHA256 = hdrMeta.SHA256
+				}
+				if hdrMeta.FileName != "" && diagFileName == "" {
+					diagFileName = hdrMeta.FileName
+				}
+				diagMu.Unlock()
+
+				if hdrMeta.ErrInfo.HasExplicitErrCode {
+					resp.Body.Close()
+					needCleanupTemp.Store(true)
+					diagMu.Lock()
+					if diagErrCode == "" {
+						diagErrCode = hdrMeta.ErrInfo.ErrCode
+						diagRedirectURL = hdrMeta.ErrInfo.RedirectURL
 					}
-					chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
-					if ctx.Err() == nil {
+					diagMu.Unlock()
+					select {
+					case errChan <- &downloadError{
+						msg:         fmt.Sprintf("%s (code=%s)", hdrMeta.ErrInfo.Message, hdrMeta.ErrInfo.ErrCode),
+						errCode:     hdrMeta.ErrInfo.ErrCode,
+						redirectURL: hdrMeta.ErrInfo.RedirectURL,
+						cleanupTemp: true,
+					}:
+					default:
+					}
+					cancel()
+					return
+				}
+
+				if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+					snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+					resp.Body.Close()
+					needCleanupTemp.Store(true)
+					errCode := strconv.Itoa(resp.StatusCode)
+					errMsg := fmt.Sprintf("该文档需要华为账号登录权限 (HTTP %d，请录入有效 Cookie)", resp.StatusCode)
+					if houpCode := ExtractHOUP401ErrorCode(snippet); houpCode != "" {
+						errCode = houpCode
+						errMsg = MapErrorCodeMessage(houpCode, "", "")
+					}
+					diagMu.Lock()
+					if diagErrCode == "" {
+						diagErrCode = errCode
+					}
+					diagMu.Unlock()
+					select {
+					case errChan <- &downloadError{msg: errMsg, errCode: errCode, cleanupTemp: true}:
+					default:
+					}
+					cancel()
+					return
+				}
+
+				if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+					resp.Body.Close()
+					if attempt < maxRetries {
+						logger.Warn("分片请求收到瞬态服务错误，准备重试",
+							zap.String("taskId", r.task.ID),
+							zap.Int("chunk", chunkIdx),
+							zap.Int("status", resp.StatusCode),
+							zap.Int("attempt", attempt+1),
+						)
+						continue
+					}
+					select {
+					case errChan <- &downloadError{
+						msg:     fmt.Sprintf("分片 %d HTTP 响应错误: %d", chunkIdx, resp.StatusCode),
+						errCode: strconv.Itoa(resp.StatusCode),
+					}:
+					default:
+					}
+					cancel()
+					return
+				}
+
+				// 【P0 防损坏校验】：多线程分片请求严禁接受 HTTP 200（否则整文件/HTML 将写入分片偏移导致损坏）
+				if resp.StatusCode == http.StatusOK {
+					snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+					resp.Body.Close()
+					needCleanupTemp.Store(true)
+					if isHtml, reason := r.checkHTMLResponse(resp, snippet, true); isHtml {
 						select {
-						case errChan <- fmt.Errorf("分片 %d 读取中断: %w", chunkIdx, rErr):
+						case errChan <- &downloadError{
+							msg:         fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason),
+							errCode:     "401",
+							cleanupTemp: true,
+						}:
+						default:
+						}
+					} else {
+						select {
+						case errChan <- &downloadError{
+							msg:              fmt.Sprintf("分片 %d 服务器返回 HTTP 200 而非 206 Partial Content，拒绝写入偏移防文件损坏", chunkIdx),
+							rangeUnsupported: true,
+							cleanupTemp:      true,
+						}:
+						default:
+						}
+					}
+					cancel()
+					return
+				}
+
+				if resp.StatusCode != http.StatusPartialContent {
+					resp.Body.Close()
+					select {
+					case errChan <- &downloadError{
+						msg:     fmt.Sprintf("分片 %d HTTP 响应错误: %d", chunkIdx, resp.StatusCode),
+						errCode: strconv.Itoa(resp.StatusCode),
+					}:
+					default:
+					}
+					cancel()
+					return
+				}
+
+				// 严格校验 Content-Range 与请求的 start / end / totalBytes 完全一致
+				crHeader := resp.Header.Get("Content-Range")
+				crStart, crEnd, crTotal, crOK := ParseContentRange(crHeader)
+				if !crOK || crStart != curStart || crEnd != origEnd || crTotal != totalBytes {
+					resp.Body.Close()
+					needCleanupTemp.Store(true)
+					select {
+					case errChan <- &downloadError{
+						msg:              fmt.Sprintf("分片 %d Content-Range 不匹配 (收到 %q，期望 bytes %d-%d/%d)", chunkIdx, crHeader, curStart, origEnd, totalBytes),
+						rangeUnsupported: true,
+						cleanupTemp:      true,
+					}:
+					default:
+					}
+					cancel()
+					return
+				}
+
+				// 先检查响应头是否为 HTML 页面（豁免 main_html / .html / .htm）
+				if isHtml, reason := r.checkHTMLResponse(resp, nil, curStart == 0); isHtml {
+					resp.Body.Close()
+					needCleanupTemp.Store(true)
+					select {
+					case errChan <- &downloadError{
+						msg:         fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason),
+						errCode:     "401",
+						cleanupTemp: true,
+					}:
+					default:
+					}
+					cancel()
+					return
+				}
+
+				currentOffset := curStart
+				firstRead := true
+				needRetry := false
+
+				for {
+					select {
+					case <-ctx.Done():
+						resp.Body.Close()
+						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+						return
+					default:
+					}
+					if r.cpuMonitor != nil {
+						if err := r.cpuMonitor.WaitIfThrottled(ctx); err != nil {
+							resp.Body.Close()
+							chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+							return
+						}
+					}
+
+					n, rErr := resp.Body.Read(buf)
+					if n > 0 {
+						if r.rateLimiter != nil {
+							if err := r.rateLimiter.Wait(ctx, n); err != nil {
+								resp.Body.Close()
+								chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+								return
+							}
+						}
+						if firstRead {
+							firstRead = false
+							if isHtml, reason := r.checkHTMLResponse(resp, buf[:n], curStart == 0); isHtml {
+								resp.Body.Close()
+								needCleanupTemp.Store(true)
+								select {
+								case errChan <- &downloadError{
+									msg:         fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason),
+									errCode:     "401",
+									cleanupTemp: true,
+								}:
+								default:
+								}
+								cancel()
+								return
+							}
+						}
+						maxWrite := origEnd - currentOffset + 1
+						if int64(n) > maxWrite {
+							resp.Body.Close()
+							needCleanupTemp.Store(true)
+							select {
+							case errChan <- &downloadError{
+								msg:              fmt.Sprintf("分片 %d 响应字节数超出 Range 上界", chunkIdx),
+								rangeUnsupported: true,
+								cleanupTemp:      true,
+							}:
+							default:
+							}
+							cancel()
+							return
+						}
+						if _, wErr := f.WriteAt(buf[:n], currentOffset); wErr != nil {
+							resp.Body.Close()
+							select {
+							case errChan <- &downloadError{msg: fmt.Sprintf("分片 %d 写入错误: %v", chunkIdx, wErr), errCode: "01", cause: wErr}:
+							default:
+							}
+							cancel()
+							return
+						}
+						currentOffset += int64(n)
+						chunkDownloaded += int64(n)
+						atomic.AddInt64(&downloadedBytes, int64(n))
+						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+					}
+
+					if rErr != nil {
+						resp.Body.Close()
+						if rErr == io.EOF {
+							// 【P1 防静默截断】：仅当实际写入字节数精确等于分片预期长度时才标记 Done=true
+							if chunkDownloaded == expectedChunkLen {
+								chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, true)
+								_ = chunkState.SaveAtomic(tempPath)
+								return
+							}
+							chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+							_ = chunkState.SaveAtomic(tempPath)
+							if attempt < maxRetries {
+								logger.Warn("分片提前 EOF 截断，将从已落盘位置续传重试",
+									zap.String("taskId", r.task.ID),
+									zap.Int("chunk", chunkIdx),
+									zap.Int64("got", chunkDownloaded),
+									zap.Int64("want", expectedChunkLen),
+									zap.Int("attempt", attempt+1),
+								)
+								needRetry = true
+								break
+							}
+							select {
+							case errChan <- &downloadError{
+								msg:          fmt.Sprintf("分片 %d 下载不完整(提前 EOF): 预期 %d 字节, 实际 %d 字节", chunkIdx, expectedChunkLen, chunkDownloaded),
+								errCode:      "99",
+								transportErr: true,
+							}:
+							default:
+							}
+							cancel()
+							return
+						}
+						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
+						_ = chunkState.SaveAtomic(tempPath)
+						if ctx.Err() != nil {
+							return
+						}
+						if attempt < maxRetries {
+							logger.Warn("分片读取中断，将从已落盘位置续传重试",
+								zap.String("taskId", r.task.ID),
+								zap.Int("chunk", chunkIdx),
+								zap.Int("attempt", attempt+1),
+								zap.Error(rErr),
+							)
+							needRetry = true
+							break
+						}
+						select {
+						case errChan <- &downloadError{
+							msg:          fmt.Sprintf("分片 %d 读取中断: %v", chunkIdx, rErr),
+							errCode:      "99",
+							transportErr: true,
+							cause:        rErr,
+						}:
 						default:
 						}
 						cancel()
+						return
 					}
+				}
+
+				if !needRetry {
 					return
 				}
 			}
-		}(ch.Index, ch.Start, ch.End, startByte, ch.Downloaded)
+		}(ch.Index, ch.Start, ch.End, ch.Downloaded)
 	}
 
 	wg.Wait()
@@ -677,6 +1181,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		r.task.ErrorCode = diagErrCode
 		r.task.RedirectURL = diagRedirectURL
 	}
+	adoptedHdrName := diagFileName
 	diagMu.Unlock()
 
 	if r.ctx.Err() != nil {
@@ -690,6 +1195,10 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 			_ = os.Remove(tempPath)
 			RemoveChunkState(tempPath)
 		}
+		var de *downloadError
+		if errors.As(err, &de) && de.errCode != "" && r.task.ErrorCode == "" {
+			r.task.ErrorCode = de.errCode
+		}
 		if r.task.ErrorCode != "" || r.task.SHA256 != "" {
 			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
 		}
@@ -698,17 +1207,31 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	default:
 	}
 
-	// 流式校验 SHA-256（若响应头包含官方 SHA256）
+	// 二次校验所有分片完整性，防止任何分片未满就落盘
+	if !chunkState.AllChunksComplete() || chunkState.TotalDownloaded() != totalBytes {
+		err := &downloadError{
+			msg:          fmt.Sprintf("多线程分片校验不完整: 预期 %d 字节, 实际 %d 字节", totalBytes, chunkState.TotalDownloaded()),
+			errCode:      "99",
+			transportErr: true,
+		}
+		r.fail(err.Error())
+		return err
+	}
+
+	// 流式校验 SHA-256（若响应头包含官方 SHA256）；校验失败立即清理 .tmp 与 .info 避免 Resume 死循环
 	if expectedSHA := strings.TrimSpace(r.task.SHA256); expectedSHA != "" {
 		r.task.VerifyStatus = "verifying"
 		r.notifyProgress(0)
 		actualSHA, ok, vErr := verifyFileSHA256(tempPath, expectedSHA)
 		if vErr != nil || !ok {
+			_ = os.Remove(tempPath)
+			RemoveChunkState(tempPath)
+			r.task.DownloadedBytes = 0
 			r.task.VerifyStatus = "failed"
 			r.task.ErrorCode = "SHA256_MISMATCH"
 			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, actualSHA, "failed")
 			r.fail(fmt.Sprintf("文件 SHA-256 校验失败: 预期 %s, 实际 %s", expectedSHA, actualSHA))
-			return fmt.Errorf("SHA-256 校验失败")
+			return &downloadError{msg: "SHA-256 校验失败", errCode: "SHA256_MISMATCH"}
 		}
 		r.task.SHA256 = actualSHA
 		r.task.VerifyStatus = "verified"
@@ -716,8 +1239,13 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		logger.Info("文件 SHA-256 完整性校验通过", zap.String("taskId", r.task.ID), zap.String("sha256", actualSHA))
 	}
 
+	// 若响应头提供合法 Content-Disposition 文件名且原任务无扩展名或为 URL_*，自动采纳
+	if adoptedHdrName != "" {
+		finalPath = r.adoptFileNameForFinalPath(finalPath, adoptedHdrName)
+	}
+
 	// 重命名为正式文件并清理续传元数据
-	os.Remove(finalPath)
+	_ = os.Remove(finalPath)
 	if err := os.Rename(tempPath, finalPath); err != nil {
 		r.fail(fmt.Sprintf("重命名文件失败: %v", err))
 		return err
@@ -743,213 +1271,350 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	return nil
 }
 
-// downloadSingleThread 单流标准下载（支持断点续传与完整性断言）
+// downloadSingleThread 单流标准下载（支持断点续传、瞬态重试与完整性断言）
 func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPath string) error {
-	var existingBytes int64
-	if fi, err := os.Stat(tempPath); err == nil {
-		existingBytes = fi.Size()
-		// 若此前为预分配截断文件或残存破损文件，重置为 0
-		if r.task.TotalBytes > 0 && existingBytes >= r.task.TotalBytes {
-			existingBytes = 0
-			_ = os.Remove(tempPath)
-		}
-	}
-
-	req, err := http.NewRequestWithContext(r.ctx, "GET", downloadURL, nil)
-	if err != nil {
-		r.fail(fmt.Sprintf("创建下载请求失败: %v", err))
-		return err
-	}
-
-	r.applyHeaders(req)
-	if existingBytes > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingBytes))
-	}
-
-	client, redirectHeaders := newDownloadHttpClientWithTraceTLS(0, 10, r.tlsConfigForURL(downloadURL))
-	resp, err := client.Do(req)
-	if err != nil {
-		if r.ctx.Err() != nil {
-			r.pause()
-			return nil
-		}
-		if strings.Contains(err.Error(), "AUTH_REQUIRED") {
-			_ = os.Remove(tempPath)
-			r.fail("下载失败：该文档需要华为账号登录权限 (请在【系统设置】中录入有效登录态 Cookie)")
-			return err
-		}
-		r.fail(fmt.Sprintf("连接服务器失败: %v", err))
-		return err
-	}
-	defer resp.Body.Close()
-
-	// 提取华为官方响应头诊断信息（ErrCode / ErrDescZh / ErrRedirectUrl / SHA256）
-	hdrMeta := ExtractDownloadHeaders(resp, *redirectHeaders)
-	if hdrMeta.SHA256 != "" {
-		r.task.SHA256 = hdrMeta.SHA256
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
-	} else if resp.StatusCode == http.StatusOK && r.task.SHA256 != "" {
-		r.task.SHA256 = ""
-		r.task.VerifyStatus = ""
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, "", "")
-	}
-	if hdrMeta.ErrInfo.ErrCode != "" {
-		_ = os.Remove(tempPath)
-		r.task.ErrorCode = hdrMeta.ErrInfo.ErrCode
-		r.task.RedirectURL = hdrMeta.ErrInfo.RedirectURL
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
-		logger.Warn("下载响应头返回官方诊断错误码",
-			zap.String("taskId", r.task.ID),
-			zap.String("errCode", hdrMeta.ErrInfo.ErrCode),
-			zap.String("message", hdrMeta.ErrInfo.Message),
-			zap.String("redirectUrl", hdrMeta.ErrInfo.RedirectURL),
-		)
-		r.fail(hdrMeta.ErrInfo.Message)
-		return fmt.Errorf("%s (code=%s)", hdrMeta.ErrInfo.Message, hdrMeta.ErrInfo.ErrCode)
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		_ = os.Remove(tempPath)
-		r.task.ErrorCode = strconv.Itoa(resp.StatusCode)
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
-		r.fail(fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (HTTP %d，请录入有效 Cookie)", resp.StatusCode))
-		return fmt.Errorf("需要登录权限: %d", resp.StatusCode)
-	}
+	maxRetries := r.effectiveMaxRetries()
+	retryBackoff := r.effectiveRetryBackoff()
 
 	var totalBytes int64
-	var file *os.File
+	var downloadedSoFar int64
+	var adoptedHdrName string
 
-	if resp.StatusCode == http.StatusPartialContent {
-		if hdrMeta.TotalSize > 0 {
-			totalBytes = hdrMeta.TotalSize
-		} else {
-			totalBytes = existingBytes + resp.ContentLength
-		}
-		file, err = os.OpenFile(tempPath, os.O_WRONLY|os.O_APPEND, 0644)
-	} else if resp.StatusCode == http.StatusOK {
-		existingBytes = 0
-		totalBytes = resp.ContentLength
-		file, err = os.Create(tempPath)
-	} else {
-		_ = os.Remove(tempPath)
-		errMsg := fmt.Sprintf("HTTP 响应错误: %d", resp.StatusCode)
-		r.fail(errMsg)
-		return fmt.Errorf("%s", errMsg)
-	}
-
-	if err != nil {
-		r.fail(fmt.Sprintf("打开本地文件失败: %v", err))
-		return err
-	}
-	defer file.Close()
-
-	r.task.TotalBytes = totalBytes
-	r.task.DownloadedBytes = existingBytes
-
-	buf := make([]byte, 64*1024)
-	var downloadedSoFar = existingBytes
-	lastTime := time.Now()
-	var bytesSinceLastTime int64
-
-	for {
-		select {
-		case <-r.ctx.Done():
-			r.pause()
-			return nil
-		default:
-		}
-		if r.cpuMonitor != nil {
-			if err := r.cpuMonitor.WaitIfThrottled(r.ctx); err != nil {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			if sleepErr := sleepWithContext(r.ctx, retryBackoff*time.Duration(attempt)); sleepErr != nil {
 				r.pause()
 				return nil
 			}
 		}
 
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if r.rateLimiter != nil {
-				if err := r.rateLimiter.Wait(r.ctx, n); err != nil {
-					r.pause()
-					return nil
-				}
-			}
-			// 如果是首个数据块，检查是否为 HTML 网页/登录页
-			if downloadedSoFar == 0 {
-				if isHtml, reason := isHtmlOrAuthPage(resp, buf[:n]); isHtml {
-					file.Close()
-					_ = os.Remove(tempPath)
-					errMsg := fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason)
-					r.fail(errMsg)
-					return fmt.Errorf("%s", errMsg)
-				}
-			}
-
-			if _, writeErr := file.Write(buf[:n]); writeErr != nil {
-				r.fail(fmt.Sprintf("写入磁盘失败: %v", writeErr))
-				return writeErr
-			}
-			downloadedSoFar += int64(n)
-			bytesSinceLastTime += int64(n)
-			r.task.DownloadedBytes = downloadedSoFar
-
-			now := time.Now()
-			elapsed := now.Sub(lastTime)
-			if elapsed >= 500*time.Millisecond {
-				rawSpeed := float64(bytesSinceLastTime) / elapsed.Seconds() / 1024.0
-				if r.smoother != nil {
-					rawSpeed = r.smoother.Add(rawSpeed)
-				}
-				r.notifyProgress(rawSpeed)
-				lastTime = now
-				bytesSinceLastTime = 0
+		var existingBytes int64
+		if fi, err := os.Stat(tempPath); err == nil {
+			existingBytes = fi.Size()
+			// 若此前为预分配截断文件或残存破损文件，重置为 0
+			if r.task.TotalBytes > 0 && existingBytes >= r.task.TotalBytes {
+				existingBytes = 0
+				_ = os.Remove(tempPath)
 			}
 		}
 
-		if readErr != nil {
-			if readErr == io.EOF {
-				break
-			}
+		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, downloadURL, nil)
+		if err != nil {
+			r.fail(fmt.Sprintf("创建下载请求失败: %v", err))
+			return err
+		}
+
+		r.applyHeaders(req)
+		if existingBytes > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingBytes))
+		}
+
+		client, redirectHeaders := newDownloadHttpClientWithTraceTLSReapply(0, 10, r.tlsConfigForURL(downloadURL), r.applyHeaders)
+		resp, err := client.Do(req)
+		if err != nil {
 			if r.ctx.Err() != nil {
 				r.pause()
 				return nil
 			}
-			r.fail(fmt.Sprintf("下载中断: %v", readErr))
-			return readErr
+			if strings.Contains(err.Error(), "AUTH_REQUIRED") {
+				_ = os.Remove(tempPath)
+				r.fail("下载失败：该文档需要华为账号登录权限 (请在【系统设置】中录入有效登录态 Cookie)")
+				return &downloadError{msg: err.Error(), errCode: "401", cause: err}
+			}
+			if attempt < maxRetries {
+				logger.Warn("单流下载连接异常，准备重试",
+					zap.String("taskId", r.task.ID),
+					zap.Int("attempt", attempt+1),
+					zap.Error(err),
+				)
+				continue
+			}
+			r.fail(fmt.Sprintf("连接服务器失败: %v", err))
+			return &downloadError{msg: fmt.Sprintf("连接服务器失败: %v", err), errCode: "99", transportErr: true, cause: err}
+		}
+
+		// 提取华为官方响应头诊断信息（ErrCode / ErrDescZh / ErrRedirectUrl / SHA256 / FileName）
+		hdrMeta := ExtractDownloadHeaders(resp, *redirectHeaders)
+		if hdrMeta.FileName != "" && adoptedHdrName == "" {
+			adoptedHdrName = hdrMeta.FileName
+		}
+		if hdrMeta.SHA256 != "" {
+			r.task.SHA256 = hdrMeta.SHA256
+			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+		} else if resp.StatusCode == http.StatusOK && r.task.SHA256 != "" {
+			r.task.SHA256 = ""
+			r.task.VerifyStatus = ""
+			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, "", "")
+		}
+		if hdrMeta.ErrInfo.HasExplicitErrCode {
+			resp.Body.Close()
+			_ = os.Remove(tempPath)
+			r.task.ErrorCode = hdrMeta.ErrInfo.ErrCode
+			r.task.RedirectURL = hdrMeta.ErrInfo.RedirectURL
+			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+			logger.Warn("下载响应头返回官方诊断错误码",
+				zap.String("taskId", r.task.ID),
+				zap.String("errCode", hdrMeta.ErrInfo.ErrCode),
+				zap.String("message", hdrMeta.ErrInfo.Message),
+				zap.String("redirectUrl", hdrMeta.ErrInfo.RedirectURL),
+			)
+			r.fail(hdrMeta.ErrInfo.Message)
+			return &downloadError{
+				msg:         fmt.Sprintf("%s (code=%s)", hdrMeta.ErrInfo.Message, hdrMeta.ErrInfo.ErrCode),
+				errCode:     hdrMeta.ErrInfo.ErrCode,
+				redirectURL: hdrMeta.ErrInfo.RedirectURL,
+			}
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+			resp.Body.Close()
+			_ = os.Remove(tempPath)
+			errCode := strconv.Itoa(resp.StatusCode)
+			errMsg := fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (HTTP %d，请录入有效 Cookie)", resp.StatusCode)
+			if houpCode := ExtractHOUP401ErrorCode(snippet); houpCode != "" {
+				errCode = houpCode
+				errMsg = MapErrorCodeMessage(houpCode, "", "")
+			}
+			r.task.ErrorCode = errCode
+			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+			r.fail(errMsg)
+			return &downloadError{msg: errMsg, errCode: errCode}
+		}
+
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			resp.Body.Close()
+			if attempt < maxRetries {
+				logger.Warn("单流下载收到瞬态服务错误，准备重试",
+					zap.String("taskId", r.task.ID),
+					zap.Int("status", resp.StatusCode),
+					zap.Int("attempt", attempt+1),
+				)
+				continue
+			}
+			errMsg := fmt.Sprintf("HTTP 响应错误: %d", resp.StatusCode)
+			r.task.ErrorCode = strconv.Itoa(resp.StatusCode)
+			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+			r.fail(errMsg)
+			return &downloadError{msg: errMsg, errCode: r.task.ErrorCode}
+		}
+
+		var file *os.File
+		var openErr error
+		if resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusOK {
+			// 仅对 200/206 响应检查 Content-Type 是否为 HTML 登录页（避免将 404/416 HTML 错误页误报为 401）
+			if isHtml, reason := r.checkHTMLResponse(resp, nil, existingBytes == 0); isHtml {
+				resp.Body.Close()
+				_ = os.Remove(tempPath)
+				errMsg := fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason)
+				r.task.ErrorCode = "401"
+				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.fail(errMsg)
+				return &downloadError{msg: errMsg, errCode: "401"}
+			}
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			if hdrMeta.TotalSize > 0 {
+				totalBytes = hdrMeta.TotalSize
+			} else if resp.ContentLength > 0 {
+				totalBytes = existingBytes + resp.ContentLength
+			}
+			if diskErr := r.checkDiskSpace(filepath.Dir(tempPath), totalBytes-existingBytes); diskErr != nil {
+				resp.Body.Close()
+				r.task.ErrorCode = "01"
+				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.fail(diskErr.Error())
+				return diskErr
+			}
+			file, openErr = os.OpenFile(tempPath, os.O_WRONLY|os.O_APPEND, 0644)
+		} else if resp.StatusCode == http.StatusOK {
+			existingBytes = 0
+			totalBytes = resp.ContentLength
+			if diskErr := r.checkDiskSpace(filepath.Dir(tempPath), totalBytes); diskErr != nil {
+				resp.Body.Close()
+				r.task.ErrorCode = "01"
+				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.fail(diskErr.Error())
+				return diskErr
+			}
+			file, openErr = os.Create(tempPath)
+		} else {
+			resp.Body.Close()
+			_ = os.Remove(tempPath)
+			errMsg := fmt.Sprintf("HTTP 响应错误: %d", resp.StatusCode)
+			r.task.ErrorCode = strconv.Itoa(resp.StatusCode)
+			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+			r.fail(errMsg)
+			return &downloadError{msg: errMsg, errCode: r.task.ErrorCode}
+		}
+
+		if openErr != nil {
+			resp.Body.Close()
+			r.fail(fmt.Sprintf("打开本地文件失败: %v", openErr))
+			return openErr
+		}
+
+		r.task.TotalBytes = totalBytes
+		r.task.DownloadedBytes = existingBytes
+
+		buf := make([]byte, 64*1024)
+		downloadedSoFar = existingBytes
+		lastTime := time.Now()
+		var bytesSinceLastTime int64
+		firstReadOfResp := true
+		needRetry := false
+
+		for {
+			select {
+			case <-r.ctx.Done():
+				file.Close()
+				resp.Body.Close()
+				r.pause()
+				return nil
+			default:
+			}
+			if r.cpuMonitor != nil {
+				if err := r.cpuMonitor.WaitIfThrottled(r.ctx); err != nil {
+					file.Close()
+					resp.Body.Close()
+					r.pause()
+					return nil
+				}
+			}
+
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				if r.rateLimiter != nil {
+					if err := r.rateLimiter.Wait(r.ctx, n); err != nil {
+						file.Close()
+						resp.Body.Close()
+						r.pause()
+						return nil
+					}
+				}
+				// 对每次响应（含续传响应）的首个数据块均检查是否为 HTML 网页/登录页
+				if firstReadOfResp {
+					firstReadOfResp = false
+					if isHtml, reason := r.checkHTMLResponse(resp, buf[:n], existingBytes == 0); isHtml {
+						file.Close()
+						resp.Body.Close()
+						_ = os.Remove(tempPath)
+						errMsg := fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason)
+						r.task.ErrorCode = "401"
+						_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+						r.fail(errMsg)
+						return &downloadError{msg: errMsg, errCode: "401"}
+					}
+				}
+
+				if _, writeErr := file.Write(buf[:n]); writeErr != nil {
+					file.Close()
+					resp.Body.Close()
+					r.task.ErrorCode = "01"
+					_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+					r.fail(fmt.Sprintf("写入磁盘失败: %v", writeErr))
+					return &downloadError{msg: fmt.Sprintf("写入磁盘失败: %v", writeErr), errCode: "01", cause: writeErr}
+				}
+				downloadedSoFar += int64(n)
+				bytesSinceLastTime += int64(n)
+				r.task.DownloadedBytes = downloadedSoFar
+
+				now := time.Now()
+				elapsed := now.Sub(lastTime)
+				if elapsed >= 500*time.Millisecond {
+					rawSpeed := float64(bytesSinceLastTime) / elapsed.Seconds() / 1024.0
+					if r.smoother != nil {
+						rawSpeed = r.smoother.Add(rawSpeed)
+					}
+					r.notifyProgress(rawSpeed)
+					lastTime = now
+					bytesSinceLastTime = 0
+				}
+			}
+
+			if readErr != nil {
+				file.Close()
+				resp.Body.Close()
+				if readErr == io.EOF {
+					// 若已知总大小但提前 EOF，则按瞬态截断重试续传
+					if r.task.TotalBytes > 0 && downloadedSoFar < r.task.TotalBytes {
+						if attempt < maxRetries {
+							logger.Warn("单流下载提前 EOF 截断，准备断点续传重试",
+								zap.String("taskId", r.task.ID),
+								zap.Int64("got", downloadedSoFar),
+								zap.Int64("want", r.task.TotalBytes),
+								zap.Int("attempt", attempt+1),
+							)
+							needRetry = true
+							break
+						}
+						_ = os.Remove(tempPath)
+						errMsg := fmt.Sprintf("文件下载不完整: 预期 %d 字节, 实际获得 %d 字节", r.task.TotalBytes, downloadedSoFar)
+						r.task.ErrorCode = "99"
+						_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+						r.fail(errMsg)
+						return &downloadError{msg: errMsg, errCode: "99", transportErr: true}
+					}
+					break
+				}
+				if r.ctx.Err() != nil {
+					r.pause()
+					return nil
+				}
+				if attempt < maxRetries {
+					logger.Warn("单流下载读取中断，准备断点续传重试",
+						zap.String("taskId", r.task.ID),
+						zap.Int("attempt", attempt+1),
+						zap.Error(readErr),
+					)
+					needRetry = true
+					break
+				}
+				r.task.ErrorCode = "99"
+				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.fail(fmt.Sprintf("下载中断: %v", readErr))
+				return &downloadError{msg: fmt.Sprintf("下载中断: %v", readErr), errCode: "99", transportErr: true, cause: readErr}
+			}
+		}
+
+		if !needRetry {
+			break
 		}
 	}
-
-	file.Close()
 
 	// 退出读取循环后强制断言长度一致性与有效性
 	if downloadedSoFar <= 0 {
 		_ = os.Remove(tempPath)
 		errMsg := "下载失败：获得文件大小为 0 字节，可能需要登录权限或直链已失效"
 		r.fail(errMsg)
-		return fmt.Errorf("%s", errMsg)
+		return &downloadError{msg: errMsg}
 	}
 
 	if r.task.TotalBytes > 0 && downloadedSoFar != r.task.TotalBytes {
 		_ = os.Remove(tempPath)
 		errMsg := fmt.Sprintf("文件下载不完整: 预期 %d 字节, 实际获得 %d 字节", r.task.TotalBytes, downloadedSoFar)
 		r.fail(errMsg)
-		return fmt.Errorf("%s", errMsg)
+		return &downloadError{msg: errMsg, errCode: "99", transportErr: true}
 	}
 	if totalBytes <= 0 {
 		totalBytes = downloadedSoFar
 		r.task.TotalBytes = downloadedSoFar
 	}
 
-	// 流式校验 SHA-256（若响应头包含官方 SHA256）
+	// 流式校验 SHA-256（若响应头包含官方 SHA256）；校验失败立即清理 .tmp 与 .info 避免 Resume 死循环
 	if expectedSHA := strings.TrimSpace(r.task.SHA256); expectedSHA != "" {
 		r.task.VerifyStatus = "verifying"
 		r.notifyProgress(0)
 		actualSHA, ok, vErr := verifyFileSHA256(tempPath, expectedSHA)
 		if vErr != nil || !ok {
+			_ = os.Remove(tempPath)
+			RemoveChunkState(tempPath)
+			r.task.DownloadedBytes = 0
 			r.task.VerifyStatus = "failed"
 			r.task.ErrorCode = "SHA256_MISMATCH"
 			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, actualSHA, "failed")
 			r.fail(fmt.Sprintf("文件 SHA-256 校验失败: 预期 %s, 实际 %s", expectedSHA, actualSHA))
-			return fmt.Errorf("SHA-256 校验失败")
+			return &downloadError{msg: "SHA-256 校验失败", errCode: "SHA256_MISMATCH"}
 		}
 		r.task.SHA256 = actualSHA
 		r.task.VerifyStatus = "verified"
@@ -957,8 +1622,13 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 		logger.Info("文件 SHA-256 完整性校验通过", zap.String("taskId", r.task.ID), zap.String("sha256", actualSHA))
 	}
 
+	// 若响应头提供合法 Content-Disposition 文件名且原任务无扩展名或为 URL_*，自动采纳
+	if adoptedHdrName != "" {
+		finalPath = r.adoptFileNameForFinalPath(finalPath, adoptedHdrName)
+	}
+
 	// 重命名为正式文件
-	os.Remove(finalPath)
+	_ = os.Remove(finalPath)
 	if err := os.Rename(tempPath, finalPath); err != nil {
 		r.fail(fmt.Sprintf("重命名文件失败: %v", err))
 		return err
@@ -1151,4 +1821,3 @@ func isFileCorruptedOrAuthHtml(filePath string) (bool, string) {
 	}
 	return false, ""
 }
-

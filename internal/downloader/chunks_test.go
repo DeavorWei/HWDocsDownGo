@@ -14,19 +14,44 @@ import (
 )
 
 func TestChunkPlanAndAtomicState(t *testing.T) {
+	// 验证默认 100MB 粒度切分
+	plan250 := BuildChunkPlan("https://download.huawei.com/dl/big.bin", 250*1024*1024, DefaultChunkSize)
+	if len(plan250.Chunks) != 3 {
+		t.Fatalf("expected 3 chunks for 250MB, got %d", len(plan250.Chunks))
+	}
+
 	dir := t.TempDir()
-	tmpPath := filepath.Join(dir, "big.bin.tmp")
-	st := BuildChunkPlan("https://download.huawei.com/dl/big.bin", 250*1024*1024, DefaultChunkSize)
+	tmpPath := filepath.Join(dir, "sample.bin.tmp")
+	totalSize := int64(300 * 1024)
+	st := BuildChunkPlan("https://download.huawei.com/dl/sample.bin", totalSize, 100*1024)
 	if len(st.Chunks) != 3 {
 		t.Fatalf("expected 3 chunks, got %d", len(st.Chunks))
 	}
-	st.UpdateChunkProgress(0, 100*1024*1024, true)
-	st.UpdateChunkProgress(1, 50*1024*1024, false)
+	st.UpdateChunkProgress(0, 100*1024, true)
+	st.UpdateChunkProgress(1, 50*1024, false)
 	if err := st.SaveAtomic(tmpPath); err != nil {
 		t.Fatalf("SaveAtomic failed: %v", err)
 	}
-	loaded := LoadChunkState(tmpPath, "https://download.huawei.com/dl/big.bin", 250*1024*1024)
-	if loaded == nil || loaded.TotalDownloaded() != 150*1024*1024 {
+
+	// 1. 临时文件不存在时，LoadChunkState 必须返回 nil
+	if loaded := LoadChunkState(tmpPath, "https://download.huawei.com/dl/sample.bin", totalSize); loaded != nil {
+		t.Fatalf("expected nil when temp file does not exist, got %+v", loaded)
+	}
+
+	// 2. 临时文件体积不匹配时，LoadChunkState 必须返回 nil
+	if err := os.WriteFile(tmpPath, make([]byte, 128), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if loaded := LoadChunkState(tmpPath, "https://download.huawei.com/dl/sample.bin", totalSize); loaded != nil {
+		t.Fatalf("expected nil when temp file size mismatches, got %+v", loaded)
+	}
+
+	// 3. 临时文件存在且大小与 totalBytes 一致时正常加载
+	if err := os.WriteFile(tmpPath, make([]byte, totalSize), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loaded := LoadChunkState(tmpPath, "https://download.huawei.com/dl/sample.bin", totalSize)
+	if loaded == nil || loaded.TotalDownloaded() != 150*1024 {
 		t.Fatalf("unexpected loaded chunk state: %+v", loaded)
 	}
 	RemoveChunkState(tmpPath)
@@ -62,9 +87,20 @@ func TestClassifyAndHOUPFallback(t *testing.T) {
 	if got := ClassifyDownloadSource("https://download.huawei.com/dl/download.do?partNo=Hp12", ""); got != "pgp_sig" {
 		t.Fatalf("expected pgp_sig, got %s", got)
 	}
-	fb, ok := BuildHOUPFallbackURL("https://download.houp.huawei.com/dl?nid=ABC&partNo=3001")
-	if !ok || !strings.HasPrefix(fb, "https://download.huawei.com/dl/download.do?") || !strings.Contains(fb, "actionFlag=download") {
-		t.Fatalf("unexpected fallback: ok=%v url=%s", ok, fb)
+	raw := "https://download.houp.huawei.com/dl?token=a%2Bb%20c&nid=ABC&partNo=3001&sig=X%2FY"
+	fb, ok := BuildHOUPFallbackURL(raw)
+	if !ok {
+		t.Fatal("expected fallback ok")
+	}
+	want := "https://download.huawei.com/dl/download.do?token=a%2Bb%20c&nid=ABC&partNo=3001&sig=X%2FY&actionFlag=download"
+	if fb != want {
+		t.Fatalf("BuildHOUPFallbackURL re-encoded or mutated query:\n got: %s\nwant: %s", fb, want)
+	}
+
+	rawWithFlag := "https://download.houp.huawei.com/dl?actionFlag=download&token=a%20b"
+	fb2, ok2 := BuildHOUPFallbackURL(rawWithFlag)
+	if !ok2 || fb2 != "https://download.huawei.com/dl/download.do?actionFlag=download&token=a%20b" {
+		t.Fatalf("unexpected fallback with existing actionFlag: ok=%v url=%s", ok2, fb2)
 	}
 }
 
@@ -110,5 +146,8 @@ func TestExportTasksCSV(t *testing.T) {
 	}
 	if !bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
 		t.Fatal("expected UTF-8 BOM")
+	}
+	if strings.Contains(string(data), "=CMD") {
+		t.Fatal("unexpected formula")
 	}
 }

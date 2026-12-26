@@ -30,10 +30,11 @@ import (
 )
 
 const (
-	DefaultCertID    = "houp-client-default"
-	DefaultIssueURL  = "https://houp.huawei.com/clientservice/v1/cert/icslite/issue"
-	DefaultRenewURL  = "https://s.houp.huawei.com/clientservice/v1/cert/renew"
-	certRenewHorizon = 30 * 24 * time.Hour
+	DefaultCertID       = "houp-client-default"
+	DefaultIssueURL     = "https://houp.huawei.com/clientservice/v1/cert/icslite/issue"
+	DefaultRenewURL     = "https://s.houp.huawei.com/clientservice/v1/cert/renew"
+	settingClientMark   = "houp_client_mark"
+	certRenewHorizon    = 30 * 24 * time.Hour
 )
 
 // CertStatus 证书脱敏状态（不含任何私钥/PEM）
@@ -48,17 +49,41 @@ type CertStatus struct {
 
 // CertManager 管理 HOUP mTLS 客户端证书（RSA-4096 + SHA512WithRSA，私钥经 DPAPI/AES 加密）
 type CertManager struct {
-	repo       *store.Repository
-	httpClient *http.Client
-	authProv   crawler.AuthProvider
-	issueURL   string
-	renewURL   string
-	deviceID   string
-	keyBits    int
+	repo               *store.Repository
+	httpClient         *http.Client
+	authProv           crawler.AuthProvider
+	issueURL           string
+	renewURL           string
+	deviceID           string
+	keyBits            int
+	insecureSkipVerify bool
+	rootCAs            *x509.CertPool
 
+	renewMu sync.Mutex
 	mu      sync.RWMutex
 	tlsCert *tls.Certificate
 	meta    *store.Certificate
+}
+
+// generateRandomClientMark 对齐 ICSLite IcsLiteSplash.createClientMark：随机生成 32 位小写 hex + "Lite"（36 字符）
+func generateRandomClientMark() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return FormatClientMark("")
+	}
+	return hex.EncodeToString(buf) + "Lite"
+}
+
+func resolvePersistentClientMark(repo *store.Repository, fallbackDeviceID string) string {
+	if repo != nil {
+		if existing := strings.TrimSpace(repo.GetSetting(settingClientMark, "")); len(existing) == 36 && strings.HasSuffix(existing, "Lite") {
+			return existing
+		}
+		mark := generateRandomClientMark()
+		_ = repo.SetSetting(settingClientMark, mark)
+		return mark
+	}
+	return FormatClientMark(fallbackDeviceID)
 }
 
 // FormatClientMark 对齐 ICSLite IcsLiteSplash.createClientMark：生成 36 位 "<32位小写hex>Lite" 客户端标识
@@ -101,7 +126,7 @@ func NewCertManager(repo *store.Repository, deviceID string) *CertManager {
 	if deviceID == "" {
 		deviceID = auth.GetDeviceID()
 	}
-	clientMark := FormatClientMark(deviceID)
+	clientMark := resolvePersistentClientMark(repo, deviceID)
 	cm := &CertManager{
 		repo:       repo,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
@@ -116,6 +141,20 @@ func NewCertManager(repo *store.Repository, deviceID string) *CertManager {
 		zap.Bool("hasCert", cm.GetStatus().HasCert),
 	)
 	return cm
+}
+
+// SetInsecureSkipVerify 显式控制是否跳过 TLS 服务端证书校验（默认 false，开启校验）
+func (cm *CertManager) SetInsecureSkipVerify(skip bool) {
+	cm.mu.Lock()
+	cm.insecureSkipVerify = skip
+	cm.mu.Unlock()
+}
+
+// SetRootCAs 注入自定义根证书池（供企业内网 CA 或 TLS 单元测试使用）
+func (cm *CertManager) SetRootCAs(pool *x509.CertPool) {
+	cm.mu.Lock()
+	cm.rootCAs = pool
+	cm.mu.Unlock()
 }
 
 // SetAuthProvider 注入 Uniportal OAuth2 认证提供者（供签发/续期证书自动附带登录态 Cookie）
@@ -171,6 +210,17 @@ func (cm *CertManager) loadFromRepo() {
 		logger.Warn("解析本地 HOUP 客户端证书与私钥对失败，需重新签发", zap.Error(err))
 		return
 	}
+	if len(tlsCert.Certificate) > 0 {
+		if x509Cert, pErr := x509.ParseCertificate(tlsCert.Certificate[0]); pErr == nil {
+			if !matchesExpectedSubject(x509Cert, cm.deviceID) {
+				logger.Warn("本地 HOUP 客户端证书 Subject CN 与当前 clientMark 不一致，忽略旧证书需重新签发",
+					zap.String("certCN", x509Cert.Subject.CommonName),
+					zap.String("expectedCN", cm.deviceID),
+				)
+				return
+			}
+		}
+	}
 	cm.mu.Lock()
 	cm.tlsCert = &tlsCert
 	cm.meta = rec
@@ -180,6 +230,26 @@ func (cm *CertManager) loadFromRepo() {
 		zap.String("subject", rec.Subject),
 		zap.Time("notAfter", rec.NotAfter),
 	)
+}
+
+func matchesExpectedSubject(cert *x509.Certificate, expectedCN string) bool {
+	if cert == nil {
+		return false
+	}
+	if strings.TrimSpace(cert.Subject.CommonName) != strings.TrimSpace(expectedCN) {
+		return false
+	}
+	hasVal := func(list []string, want string) bool {
+		for _, v := range list {
+			if strings.EqualFold(strings.TrimSpace(v), want) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasVal(cert.Subject.Country, "CN") &&
+		hasVal(cert.Subject.Organization, "Huawei") &&
+		hasVal(cert.Subject.OrganizationalUnit, "ICS_LITE")
 }
 
 // GenerateKeyAndCSR 生成 RSA-4096 私钥与 SHA512WithRSA CSR（Subject: C=CN, O=Huawei, OU=ICS_LITE, CN=<deviceId>）
@@ -212,7 +282,12 @@ func (cm *CertManager) GenerateKeyAndCSR() (keyPEM []byte, csrPEM []byte, err er
 		logger.Error("生成 HOUP CSR 失败", zap.Error(err))
 		return nil, nil, fmt.Errorf("生成 CSR 失败: %w", err)
 	}
-	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
+	pkcs8Bytes, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		logger.Error("编码 PKCS#8 私钥失败", zap.Error(err))
+		return nil, nil, fmt.Errorf("编码 PKCS#8 私钥失败: %w", err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8Bytes})
 	csrPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
 	logger.Debug("HOUP RSA 密钥与 CSR 生成完成",
 		zap.Int("keyBits", bits),
@@ -235,8 +310,14 @@ func (cm *CertManager) IssueCert(ctx context.Context) (*CertStatus, error) {
 	return cm.submitCSR(ctx, cm.issueURL, keyPEM, csrPEM, false)
 }
 
-// RenewCert 当证书距过期不足 30 天时自动向 s.houp.huawei.com 续期（使用当前 mTLS 证书认证）
+// RenewCert 当证书距过期不足 30 天时向 s.houp.huawei.com 续期（强制使用当前 mTLS 证书认证）
 func (cm *CertManager) RenewCert(ctx context.Context) (*CertStatus, error) {
+	cm.mu.RLock()
+	hasCert := cm.tlsCert != nil
+	cm.mu.RUnlock()
+	if !hasCert {
+		return nil, fmt.Errorf("当前未持有有效的 HOUP 客户端证书，无法续期，请先执行签发")
+	}
 	logger.Info("开始向 HOUP 续期 mTLS 客户端证书",
 		zap.String("endpoint", cm.renewURL),
 		zap.String("deviceId", cm.deviceID),
@@ -248,23 +329,29 @@ func (cm *CertManager) RenewCert(ctx context.Context) (*CertStatus, error) {
 	return cm.submitCSR(ctx, cm.renewURL, keyPEM, csrPEM, true)
 }
 
+// EnsureValidCert 对齐 ICSLite CertificateInterceptor：在 HOUP 请求前以单飞方式自动检查并续期临近过期证书
+func (cm *CertManager) EnsureValidCert(ctx context.Context) error {
+	st := cm.GetStatus()
+	if !st.HasCert || !st.NeedsRenew {
+		return nil
+	}
+	cm.renewMu.Lock()
+	defer cm.renewMu.Unlock()
+	st = cm.GetStatus()
+	if !st.HasCert || !st.NeedsRenew {
+		return nil
+	}
+	_, err := cm.RenewCert(ctx)
+	return err
+}
+
 func (cm *CertManager) clientForCSR(endpoint string, useMTLS bool) *http.Client {
 	cm.mu.RLock()
 	baseClient := cm.httpClient
 	hasCert := cm.tlsCert != nil
+	rootCAs := cm.rootCAs
+	skipVerify := cm.insecureSkipVerify
 	cm.mu.RUnlock()
-
-	if !useMTLS || !hasCert || !strings.HasPrefix(strings.ToLower(endpoint), "https://") {
-		if baseClient != nil {
-			return baseClient
-		}
-		return &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				Proxy: proxy.GlobalProxyFunc,
-			},
-		}
-	}
 
 	var tr *http.Transport
 	if baseClient != nil {
@@ -274,12 +361,21 @@ func (cm *CertManager) clientForCSR(endpoint string, useMTLS bool) *http.Client 
 	}
 	if tr == nil {
 		tr = &http.Transport{
-			Proxy:               proxy.GlobalProxyFunc,
-			MaxIdleConns:        10,
-			IdleConnTimeout:     60 * time.Second,
+			Proxy:           proxy.GlobalProxyFunc,
+			MaxIdleConns:    10,
+			IdleConnTimeout: 60 * time.Second,
 		}
 	}
-	tr.TLSClientConfig = cm.GetTLSConfig()
+	if useMTLS && hasCert && strings.HasPrefix(strings.ToLower(endpoint), "https://") {
+		tr.TLSClientConfig = cm.GetTLSConfig()
+	} else if strings.HasPrefix(strings.ToLower(endpoint), "https://") && (rootCAs != nil || skipVerify) {
+		tlsCfg := &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: skipVerify,
+			RootCAs:            rootCAs,
+		}
+		tr.TLSClientConfig = tlsCfg
+	}
 	timeout := 30 * time.Second
 	if baseClient != nil && baseClient.Timeout > 0 {
 		timeout = baseClient.Timeout
@@ -497,11 +593,16 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 	var notBefore, notAfter time.Time
 	var subject string
 	if len(tlsCert.Certificate) > 0 {
-		if x509Cert, pErr := x509.ParseCertificate(tlsCert.Certificate[0]); pErr == nil {
-			notBefore = x509Cert.NotBefore
-			notAfter = x509Cert.NotAfter
-			subject = x509Cert.Subject.String()
+		x509Cert, pErr := x509.ParseCertificate(tlsCert.Certificate[0])
+		if pErr != nil {
+			return nil, fmt.Errorf("解析 HOUP 签发 X509 证书失败: %w", pErr)
 		}
+		if !matchesExpectedSubject(x509Cert, cm.deviceID) {
+			return nil, fmt.Errorf("HOUP 签发证书 Subject 不符合预期 (got=%q, expectedCN=%q)", x509Cert.Subject.String(), cm.deviceID)
+		}
+		notBefore = x509Cert.NotBefore
+		notAfter = x509Cert.NotAfter
+		subject = x509Cert.Subject.String()
 	}
 
 	encKey, err := auth.EncryptSecret(string(keyPEM))
@@ -563,16 +664,28 @@ func (cm *CertManager) GetStatus() CertStatus {
 	}
 }
 
-// GetTLSConfig 返回可用于 HOUP mTLS 请求的 tls.Config
+// GetTLSConfig 返回可用于 HOUP mTLS 请求的 tls.Config（默认开启服务端证书与主机名校验）
 func (cm *CertManager) GetTLSConfig() *tls.Config {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
 	cfg := &tls.Config{
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: cm.insecureSkipVerify,
+		RootCAs:            cm.rootCAs,
 		MinVersion:         tls.VersionTLS12,
 	}
 	if cm.tlsCert != nil {
 		cfg.Certificates = []tls.Certificate{*cm.tlsCert}
 	}
 	return cfg
+}
+
+// GetNonMTLSTLSConfig 返回不带 HOUP 客户端证书的普通 TLS 配置（用于 support.huawei.com）
+func (cm *CertManager) GetNonMTLSTLSConfig() *tls.Config {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return &tls.Config{
+		InsecureSkipVerify: cm.insecureSkipVerify,
+		RootCAs:            cm.rootCAs,
+		MinVersion:         tls.VersionTLS12,
+	}
 }

@@ -152,6 +152,104 @@ type OfflineCheckResult struct {
 	IsOffline bool   `json:"isOffline"`
 }
 
+// ICSLiteDocNode 对应 ICSLite DocNodeDto（/icsliteweb/rest/v1/getdocinfosbynids 返回结构）
+type ICSLiteDocNode struct {
+	NID              string `json:"nid"`
+	Mid              string `json:"mid"`
+	Name             string `json:"name"`
+	Top              string `json:"top"`
+	Lang             string `json:"lang"`
+	Status           string `json:"status"`
+	Security         string `json:"security"`
+	Description      string `json:"description"`
+	Keywords         string `json:"keywords"`
+	ContentDef       string `json:"contentDef"`
+	PublishTime      string `json:"publishTime"`
+	LastUpdateTime   string `json:"lastUpdateTime"`
+	LastUpdateBy     string `json:"lastUpdateBy"`
+	MidLang          string `json:"midLang"`
+	RefNID           string `json:"refNid"`
+	CreateBy         string `json:"createBy"`
+	CreateTime       string `json:"createTime"`
+	ESLastUpdateTime string `json:"esLastUpdateTime"`
+	RID              string `json:"rid"`
+	Direct           string `json:"direct"`
+}
+
+var officeFileTypeMap = map[string]string{
+	"FT-txt":     "txt",
+	"FT-xls":     "excel",
+	"FT-htm":     "html",
+	"FT-word":    "word",
+	"FT-ppt":     "ppt",
+	"FT-pdf":     "pdf",
+	"FT-media":   "media",
+	"FT-others":  "others",
+	"EFT-xls":    "excel",
+	"EFT-htm":    "html",
+	"EFT-word":   "word",
+	"EFT-ppt":    "ppt",
+	"EFT-pdf":    "pdf",
+	"EFT-media":  "media",
+	"EFT-others": "others",
+}
+
+func checkICSLiteEnvelopeCode(code interface{}, msg, message string) error {
+	if code == nil {
+		return nil
+	}
+	var codeStr string
+	switch v := code.(type) {
+	case string:
+		codeStr = strings.TrimSpace(v)
+	case float64:
+		codeStr = strconv.FormatInt(int64(v), 10)
+	case int:
+		codeStr = strconv.Itoa(v)
+	case int64:
+		codeStr = strconv.FormatInt(v, 10)
+	default:
+		codeStr = strings.TrimSpace(fmt.Sprintf("%v", v))
+	}
+	lower := strings.ToLower(codeStr)
+	if codeStr == "" || codeStr == "0" || codeStr == "200" || lower == "success" || lower == "ok" || lower == "<nil>" {
+		return nil
+	}
+	detail := strings.TrimSpace(msg)
+	if detail == "" {
+		detail = strings.TrimSpace(message)
+	}
+	if detail != "" {
+		return fmt.Errorf("ICSLite 接口返回业务失败 (code=%s): %s", codeStr, detail)
+	}
+	return fmt.Errorf("ICSLite 接口返回业务失败 (code=%s)", codeStr)
+}
+
+func stripOfficeFileTypePrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	parts := strings.Split(s, "-")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if tok := strings.TrimSpace(parts[i]); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}
+
+func mapOfficeTypeID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if mapped, ok := officeFileTypeMap[s]; ok {
+		return mapped
+	}
+	return ""
+}
+
 // ICSLiteClient 华为官方 ICSLite 客户端接口集群（/icsliteweb/*）
 type ICSLiteClient struct {
 	httpClient *HttpClient
@@ -237,10 +335,19 @@ func (c *ICSLiteClient) FetchProdNames(ctx context.Context) ([]string, error) {
 	}
 
 	var envelope struct {
-		Code interface{} `json:"code"`
-		Data []string    `json:"data"`
+		Code    interface{} `json:"code"`
+		Msg     string      `json:"msg"`
+		Message string      `json:"message"`
+		Data    []string    `json:"data"`
 	}
-	if err := json.Unmarshal(body, &envelope); err == nil && envelope.Data != nil {
+	if err := json.Unmarshal(body, &envelope); err == nil && (envelope.Data != nil || envelope.Code != nil) {
+		if err := checkICSLiteEnvelopeCode(envelope.Code, envelope.Msg, envelope.Message); err != nil {
+			logger.Warn("ICSLite 全量产品名接口返回业务错误", zap.Error(err))
+			return nil, err
+		}
+		if envelope.Data == nil {
+			return []string{}, nil
+		}
 		c.setProdNamesCache(envelope.Data)
 		logger.Info("拉取 ICSLite 全量产品名成功", zap.Int("count", len(envelope.Data)))
 		return envelope.Data, nil
@@ -320,11 +427,9 @@ func SuggestProdNames(query string, allNames []string, limit int) []string {
 		matches = append(matches, matchItem{name: name, startIdx: startIdx, maxLength: maxL})
 	}
 
+	// 对齐 OnlineQueryUtils.java:77-82：仅按匹配起始位置稳定排序，相同起始位置保持原始输入顺序
 	sort.SliceStable(matches, func(i, j int) bool {
-		if matches[i].startIdx != matches[j].startIdx {
-			return matches[i].startIdx < matches[j].startIdx
-		}
-		return matches[i].name < matches[j].name
+		return matches[i].startIdx < matches[j].startIdx
 	})
 
 	if limit > 0 && len(matches) > limit {
@@ -343,8 +448,8 @@ func (c *ICSLiteClient) FetchProdVersions(ctx context.Context, prodName, prodVer
 	if name == "" {
 		return nil, fmt.Errorf("获取产品版本列表失败: prodname 不能为空")
 	}
-	// 华为 getprodvers 接口对 prodver 有非空校验（传空串会返回 400 BINDING_ERROR），
-	// 未指定版本前缀时使用 "all"，服务端会回退返回该产品的全部版本列表。
+	// 注：原版 onlinequery.js 仅在用户输入非空版本前缀时调用 getprodvers；
+	// 华为线上接口对 prodver 有非空校验（空串返回 400 BINDING_ERROR），故当调用方未传前缀时兜底为 "all"。
 	ver := strings.TrimSpace(prodVer)
 	if ver == "" {
 		ver = "all"
@@ -364,10 +469,19 @@ func (c *ICSLiteClient) FetchProdVersions(ctx context.Context, prodName, prodVer
 		return nil, fmt.Errorf("获取产品版本列表失败: %w", err)
 	}
 	var env struct {
-		Code interface{} `json:"code"`
-		Data []string    `json:"data"`
+		Code    interface{} `json:"code"`
+		Msg     string      `json:"msg"`
+		Message string      `json:"message"`
+		Data    []string    `json:"data"`
 	}
-	if err := json.Unmarshal(body, &env); err == nil && env.Data != nil {
+	if err := json.Unmarshal(body, &env); err == nil && (env.Data != nil || env.Code != nil) {
+		if err := checkICSLiteEnvelopeCode(env.Code, env.Msg, env.Message); err != nil {
+			logger.Warn("查询 ICSLite 产品版本列表返回业务错误", zap.String("prodName", name), zap.Error(err))
+			return nil, err
+		}
+		if env.Data == nil {
+			return []string{}, nil
+		}
 		logger.Debug("获取 ICSLite 产品版本列表成功", zap.String("prodName", name), zap.Int("versionCount", len(env.Data)))
 		return env.Data, nil
 	}
@@ -401,35 +515,54 @@ func (c *ICSLiteClient) FetchDocInfos(ctx context.Context, prodName, prodVer, la
 		return nil, fmt.Errorf("获取 ICSLite 文档包列表失败: %w", err)
 	}
 
-	var env struct {
-		Code interface{}      `json:"code"`
-		Data []ICSLiteLibInfo `json:"data"`
+	var envRaw struct {
+		Code    interface{}     `json:"code"`
+		Msg     string          `json:"msg"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(body, &env); err == nil && env.Data != nil {
-		for i := range env.Data {
-			normalizeLibInfoPlace(&env.Data[i])
+	if err := json.Unmarshal(body, &envRaw); err == nil {
+		if err := checkICSLiteEnvelopeCode(envRaw.Code, envRaw.Msg, envRaw.Message); err != nil {
+			logger.Warn("查询 ICSLite 文档包列表返回业务错误", zap.String("prodName", prodName), zap.Error(err))
+			return nil, err
 		}
-		logger.Debug("获取 ICSLite 文档包列表成功", zap.String("prodName", prodName), zap.Int("count", len(env.Data)))
-		return env.Data, nil
-	}
-
-	var envStr struct {
-		Code interface{} `json:"code"`
-		Data string      `json:"data"`
-	}
-	if err := json.Unmarshal(body, &envStr); err == nil && envStr.Data != "" {
+		trimmedData := strings.TrimSpace(string(envRaw.Data))
+		if trimmedData == "" || trimmedData == "null" {
+			return []ICSLiteLibInfo{}, nil
+		}
 		var list []ICSLiteLibInfo
-		if err2 := json.Unmarshal([]byte(envStr.Data), &list); err2 == nil {
+		if err2 := json.Unmarshal(envRaw.Data, &list); err2 == nil {
 			for i := range list {
 				normalizeLibInfoPlace(&list[i])
 			}
+			logger.Debug("获取 ICSLite 文档包列表成功", zap.String("prodName", prodName), zap.Int("count", len(list)))
 			return list, nil
-		} else {
-			return nil, fmt.Errorf("解析 ICSLite 文档包内层 JSON 失败: %w", err2)
 		}
+		var innerStr string
+		if err2 := json.Unmarshal(envRaw.Data, &innerStr); err2 == nil {
+			if strings.TrimSpace(innerStr) == "" {
+				return []ICSLiteLibInfo{}, nil
+			}
+			if err3 := json.Unmarshal([]byte(innerStr), &list); err3 == nil {
+				for i := range list {
+					normalizeLibInfoPlace(&list[i])
+				}
+				return list, nil
+			} else {
+				return nil, fmt.Errorf("解析 ICSLite 文档包内层 JSON 失败: %w", err3)
+			}
+		}
+		return nil, fmt.Errorf("解析 ICSLite 文档包响应 data 字段失败")
 	}
 
-	return []ICSLiteLibInfo{}, nil
+	var direct []ICSLiteLibInfo
+	if err := json.Unmarshal(body, &direct); err == nil {
+		for i := range direct {
+			normalizeLibInfoPlace(&direct[i])
+		}
+		return direct, nil
+	}
+	return nil, fmt.Errorf("解析 ICSLite 文档包列表 JSON 失败")
 }
 
 func normalizeLibInfoPlace(info *ICSLiteLibInfo) {
@@ -443,35 +576,55 @@ func normalizeLibInfoPlace(info *ICSLiteLibInfo) {
 	}
 }
 
-// FetchOfficeDocs 检索 PDF/Office/多媒体单文档
+// FetchOfficeDocs 检索 PDF/Office/多媒体单文档（对齐 OnlineQueryBusinessHandler.getOfficeDocuments：POST JSON Body + 0-based pageIndex）
 func (c *ICSLiteClient) FetchOfficeDocs(ctx context.Context, req OfficeQueryReq) (*OfficeQueryResp, error) {
-	if req.PageIndex <= 0 {
-		req.PageIndex = 1
+	if req.PageIndex < 0 {
+		req.PageIndex = 0
 	}
 	if req.PageSize <= 0 {
 		req.PageSize = 20
+	} else if req.PageSize > 100 {
+		req.PageSize = 100
 	}
 	req.Lang = normalizeLang(req.Lang)
-	req.DomainType = normalizeDomain(req.DomainType)
+	domain := strings.ToLower(strings.TrimSpace(req.DomainType))
+	if domain != "support" && domain != "supporte" {
+		domain = "supporte"
+	}
+	req.DomainType = domain
+	if strings.TrimSpace(req.DocType) == "" {
+		req.DocType = "all"
+	}
+	if strings.TrimSpace(req.SortAsc) == "" {
+		req.SortAsc = "0"
+	}
 
-	form := url.Values{}
-	form.Set("docName", req.DocName)
-	form.Set("lang", req.Lang)
-	form.Set("domainType", req.DomainType)
-	form.Set("docType", req.DocType)
-	form.Set("sortAsc", req.SortAsc)
-	form.Set("pageIndex", strconv.Itoa(req.PageIndex))
-	form.Set("pageSize", strconv.Itoa(req.PageSize))
+	// 对齐 Java OnlineQueryBusinessHandler.java:284：将 OfficeOnlineQueryDto 转为 Map<String,String> 后 POST JSON Body
+	payloadMap := map[string]string{
+		"docName":    strings.TrimSpace(req.DocName),
+		"lang":       req.Lang,
+		"domainType": req.DomainType,
+		"docType":    strings.TrimSpace(req.DocType),
+		"sortAsc":    strings.TrimSpace(req.SortAsc),
+		"pageIndex":  strconv.Itoa(req.PageIndex),
+		"pageSize":   strconv.Itoa(req.PageSize),
+	}
+	payload, err := json.Marshal(payloadMap)
+	if err != nil {
+		return nil, fmt.Errorf("编码 Office 检索参数失败: %w", err)
+	}
 
-	fullURL := c.baseURL + icsLiteOfficeDocsPath + "?" + form.Encode()
-	body, err := c.doICSLiteReq(ctx, "POST", fullURL, nil, "application/x-www-form-urlencoded")
+	fullURL := c.baseURL + icsLiteOfficeDocsPath
+	body, err := c.doICSLiteReq(ctx, "POST", fullURL, payload, "application/json; charset=utf-8")
 	if err != nil {
 		return nil, fmt.Errorf("检索 Office 文档失败: %w", err)
 	}
 
 	var env struct {
-		Code interface{} `json:"code"`
-		Data struct {
+		Code    interface{} `json:"code"`
+		Msg     string      `json:"msg"`
+		Message string      `json:"message"`
+		Data    struct {
 			Total    int              `json:"total"`
 			DocList  []OfficeDocItem  `json:"docList"`
 			TypeList []OfficeTypeTerm `json:"typeList"`
@@ -480,44 +633,76 @@ func (c *ICSLiteClient) FetchOfficeDocs(ctx context.Context, req OfficeQueryReq)
 	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, fmt.Errorf("解析 Office 文档列表 JSON 失败: %w", err)
 	}
+	if err := checkICSLiteEnvelopeCode(env.Code, env.Msg, env.Message); err != nil {
+		return nil, err
+	}
+
+	rows := env.Data.DocList
+	if rows == nil {
+		rows = []OfficeDocItem{}
+	}
+	var typeList []OfficeTypeTerm
+	if req.DomainType == "support" {
+		for i := range rows {
+			rows[i].FileType = stripOfficeFileTypePrefix(rows[i].FileType)
+		}
+		typeList = make([]OfficeTypeTerm, len(env.Data.TypeList))
+		copy(typeList, env.Data.TypeList)
+		for i := range typeList {
+			typeList[i].TypeID = mapOfficeTypeID(typeList[i].TypeID)
+		}
+	} else {
+		// supporte 域对齐 Java：清空每条 fileType 且不返回 typeList
+		for i := range rows {
+			rows[i].FileType = ""
+		}
+		typeList = []OfficeTypeTerm{}
+	}
+
 	return &OfficeQueryResp{
 		Total:    env.Data.Total,
-		Rows:     env.Data.DocList,
-		TypeList: env.Data.TypeList,
+		Rows:     rows,
+		TypeList: typeList,
 	}, nil
 }
 
-// FetchDocInfosByNIDs 按 NID 批量查询文档节点详情
-func (c *ICSLiteClient) FetchDocInfosByNIDs(ctx context.Context, nids []string) ([]ICSLiteLibInfo, error) {
+// FetchDocInfosByNIDs 按 NID 批量查询文档节点详情（对齐 FollowProductServiceHandler & DocNodeDto）
+func (c *ICSLiteClient) FetchDocInfosByNIDs(ctx context.Context, nids []string) ([]ICSLiteDocNode, error) {
 	if len(nids) == 0 {
-		return []ICSLiteLibInfo{}, nil
+		return []ICSLiteDocNode{}, nil
 	}
 	payload, _ := json.Marshal(nids)
 	fullURL := c.baseURL + icsLiteDocByNIDsPath
-	body, err := c.doICSLiteReq(ctx, "POST", fullURL, payload, "application/json")
+	body, err := c.doICSLiteReq(ctx, "POST", fullURL, payload, "application/json; charset=utf-8")
 	if err != nil {
 		return nil, fmt.Errorf("按 NID 批量查询文档失败: %w", err)
 	}
 	var env struct {
-		Code interface{}      `json:"code"`
-		Data []ICSLiteLibInfo `json:"data"`
+		Code    interface{}      `json:"code"`
+		Msg     string           `json:"msg"`
+		Message string           `json:"message"`
+		Data    []ICSLiteDocNode `json:"data"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, fmt.Errorf("解析按 NID 文档响应失败: %w", err)
 	}
-	for i := range env.Data {
-		normalizeLibInfoPlace(&env.Data[i])
+	if err := checkICSLiteEnvelopeCode(env.Code, env.Msg, env.Message); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return []ICSLiteDocNode{}, nil
 	}
 	return env.Data, nil
 }
 
-// CheckDocsOffline 分批巡检文档下线状态（每批 10 条，对齐 ICSLite）
+// CheckDocsOffline 分批巡检文档下线状态（每批 10 条，校验业务 code 并上报批次异常）
 func (c *ICSLiteClient) CheckDocsOffline(ctx context.Context, items []OfflineCheckItem) ([]OfflineCheckResult, error) {
 	if len(items) == 0 {
 		return []OfflineCheckResult{}, nil
 	}
 	fullURL := c.baseURL + icsLiteDocOfflinePath
 	var results []OfflineCheckResult
+	var batchErrs []string
 
 	for start := 0; start < len(items); start += icsLiteOfflineBatchSize {
 		end := start + icsLiteOfflineBatchSize
@@ -526,18 +711,30 @@ func (c *ICSLiteClient) CheckDocsOffline(ctx context.Context, items []OfflineChe
 		}
 		batch := items[start:end]
 		payload, _ := json.Marshal(batch)
-		body, err := c.doICSLiteReq(ctx, "POST", fullURL, payload, "application/json")
+		body, err := c.doICSLiteReq(ctx, "POST", fullURL, payload, "application/json; charset=utf-8")
 		if err != nil {
 			logger.Warn("批次检测文档下线状态失败", zap.Int("batchStart", start), zap.Error(err))
+			batchErrs = append(batchErrs, fmt.Sprintf("batch[%d:%d]: %v", start, end, err))
 			continue
 		}
 		var env struct {
-			Code interface{}          `json:"code"`
-			Data []OfflineCheckResult `json:"data"`
+			Code    interface{}          `json:"code"`
+			Msg     string               `json:"msg"`
+			Message string               `json:"message"`
+			Data    []OfflineCheckResult `json:"data"`
 		}
-		if err := json.Unmarshal(body, &env); err == nil {
-			results = append(results, env.Data...)
+		if err := json.Unmarshal(body, &env); err != nil {
+			batchErrs = append(batchErrs, fmt.Sprintf("batch[%d:%d]: 解析响应失败: %v", start, end, err))
+			continue
 		}
+		if err := checkICSLiteEnvelopeCode(env.Code, env.Msg, env.Message); err != nil {
+			batchErrs = append(batchErrs, fmt.Sprintf("batch[%d:%d]: %v", start, end, err))
+			continue
+		}
+		results = append(results, env.Data...)
+	}
+	if len(batchErrs) > 0 {
+		return results, fmt.Errorf("检测文档下线状态部分或全部失败: %s", strings.Join(batchErrs, "; "))
 	}
 	return results, nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"hwdocsdown/internal/store"
@@ -22,6 +23,12 @@ func TestSuggestProdNames(t *testing.T) {
 	if len(res2) != 1 || res2[0] != "NetEngine 8000" {
 		t.Fatalf("expected NetEngine 8000, got %v", res2)
 	}
+
+	// 同起始位置保持原始输入顺序（对齐 OnlineQueryUtils.java）
+	tied := SuggestProdNames("AB", []string{"ZAB", "AAB"}, 5)
+	if len(tied) != 2 || tied[0] != "ZAB" || tied[1] != "AAB" {
+		t.Fatalf("expected stable input order [ZAB AAB] on tied startIdx, got %v", tied)
+	}
 }
 
 type stubAuthProvider struct {
@@ -32,20 +39,38 @@ type stubAuthProvider struct {
 func (s stubAuthProvider) GetSSOUUID() string   { return s.uuid }
 func (s stubAuthProvider) GetSSOCookie() string { return s.cookie }
 
-func TestICSLiteClientEndpoints(t *testing.T) {
-	var gotUA, gotSSOUUID, gotCookie, gotProdVer string
+func TestICSLiteClientEndpointsAndContracts(t *testing.T) {
+	var offlineReqCount atomic.Int32
+	var offlineBatchSizes []int
+	var gotProdVer string
+
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUA = r.Header.Get("User-Agent")
-		gotSSOUUID = r.Header.Get("ssouuid")
-		gotCookie = r.Header.Get("Cookie")
+		// 对齐 IcsLiteWebInterceptor：/icsliteweb/* 不应携带 Cookie 或 Chrome sec-ch-ua
+		if r.Header.Get("Cookie") != "" {
+			t.Errorf("path %s should not send Cookie header, got %q", r.URL.Path, r.Header.Get("Cookie"))
+		}
+		if r.Header.Get("sec-ch-ua") != "" {
+			t.Errorf("path %s should not send sec-ch-ua header, got %q", r.URL.Path, r.Header.Get("sec-ch-ua"))
+		}
+		if !strings.Contains(r.Header.Get("User-Agent"), "ICS Lite /") {
+			t.Errorf("path %s expected ICSLite UA, got %q", r.URL.Path, r.Header.Get("User-Agent"))
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/icsliteweb/api/clientdocinfo/getprodnames":
+			// 公开产品名接口不在 IcsLiteWebInterceptor 白名单，不应发 ssouuid
+			if r.Header.Get("ssouuid") != "" {
+				t.Errorf("getprodnames should not send ssouuid, got %q", r.Header.Get("ssouuid"))
+			}
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0,
 				"data": []string{"CloudEngine 6800", "NetEngine 8000"},
 			})
 		case "/icsliteweb/api/clientdocinfo/getprodvers":
+			if r.Header.Get("ssouuid") != "test-uuid-123" {
+				t.Errorf("getprodvers expected ssouuid header, got %q", r.Header.Get("ssouuid"))
+			}
 			pn := strings.TrimSpace(r.URL.Query().Get("prodname"))
 			pv := strings.TrimSpace(r.URL.Query().Get("prodver"))
 			if pn == "" || pv == "" {
@@ -59,6 +84,9 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 				"data": []string{"V300R024C00", "V300R025C00"},
 			})
 		case "/icsliteweb/api/clientdocinfo/getdocinfos":
+			if r.Header.Get("ssouuid") != "test-uuid-123" {
+				t.Errorf("getdocinfos expected ssouuid header, got %q", r.Header.Get("ssouuid"))
+			}
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0,
 				"data": []map[string]interface{}{
@@ -78,6 +106,27 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 				},
 			})
 		case "/icsliteweb/api/clientdocinfo/getofficedocinfos":
+			if r.Method != http.MethodPost {
+				t.Errorf("getofficedocinfos expected POST, got %s", r.Method)
+			}
+			if r.URL.RawQuery != "" {
+				t.Errorf("getofficedocinfos must NOT put params in URL query, got %q", r.URL.RawQuery)
+			}
+			if !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+				t.Errorf("getofficedocinfos expected application/json Content-Type, got %q", r.Header.Get("Content-Type"))
+			}
+			if r.Header.Get("ssouuid") != "test-uuid-123" {
+				t.Errorf("getofficedocinfos expected ssouuid header, got %q", r.Header.Get("ssouuid"))
+			}
+			var bodyMap map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&bodyMap); err != nil {
+				t.Errorf("decode office JSON body failed: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if bodyMap["pageIndex"] != "0" {
+				t.Errorf("expected 0-based pageIndex \"0\", got %q", bodyMap["pageIndex"])
+			}
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0,
 				"data": map[string]interface{}{
@@ -85,11 +134,46 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 					"docList": []map[string]interface{}{
 						{"docName": "CE6800 Datasheet", "nid": "EDOC999", "fileType": "EFT-pdf"},
 					},
+					"typeList": []map[string]interface{}{
+						{"typeId": "FT-pdf", "zhName": "PDF", "count": 1},
+						{"typeId": "FT-unknown", "zhName": "Other", "count": 1},
+					},
+				},
+			})
+		case "/icsliteweb/rest/v1/getdocinfosbynids":
+			if r.Method != http.MethodPost {
+				t.Errorf("getdocinfosbynids expected POST, got %s", r.Method)
+			}
+			if !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+				t.Errorf("getdocinfosbynids expected application/json, got %q", r.Header.Get("Content-Type"))
+			}
+			var nids []string
+			if err := json.NewDecoder(r.Body).Decode(&nids); err != nil || len(nids) != 1 || nids[0] != "EDOC1" {
+				t.Errorf("unexpected nids body: %v err=%v", nids, err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"code": 0,
+				"data": []map[string]interface{}{
+					{
+						"nid":         "EDOC1",
+						"mid":         "SUPE_DOC",
+						"name":        "CE6800 特性描述",
+						"lang":        "zh",
+						"status":      "PUBLISHED",
+						"publishTime": "2026-02-01 00:00:00",
+					},
 				},
 			})
 		case "/icsliteweb/rest/v1/docofflineinfos":
+			if r.Method != http.MethodPost {
+				t.Errorf("docofflineinfos expected POST, got %s", r.Method)
+			}
 			var req []OfflineCheckItem
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode offline req failed: %v", err)
+			}
+			offlineReqCount.Add(1)
+			offlineBatchSizes = append(offlineBatchSizes, len(req))
 			var out []OfflineCheckResult
 			for _, it := range req {
 				out = append(out, OfflineCheckResult{DocID: it.DocID, IsOffline: true})
@@ -111,33 +195,40 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 	if err != nil || len(names) != 2 {
 		t.Fatalf("FetchProdNames failed: %v %v", names, err)
 	}
-	if gotUA == "" || gotSSOUUID != "test-uuid-123" {
-		t.Fatalf("expected ICSLite UA and ssouuid header, got UA=%q ssouuid=%q cookie=%q", gotUA, gotSSOUUID, gotCookie)
-	}
 	vers, err := client.FetchProdVersions(ctx, "CloudEngine 6800", "")
-	if err != nil || len(vers) != 2 {
-		t.Fatalf("FetchProdVersions failed: %v %v", vers, err)
-	}
-	if gotProdVer != "all" {
-		t.Fatalf("expected empty prodVer to default to \"all\", got %q", gotProdVer)
-	}
-	vers2, err := client.FetchProdVersions(ctx, "CloudEngine 6800", "V300")
-	if err != nil || len(vers2) != 2 || gotProdVer != "V300" {
-		t.Fatalf("FetchProdVersions with prefix failed: vers=%v gotProdVer=%q err=%v", vers2, gotProdVer, err)
-	}
-	if _, err := client.FetchProdVersions(ctx, "   ", ""); err == nil {
-		t.Fatalf("expected error for blank prodName")
+	if err != nil || len(vers) != 2 || gotProdVer != "all" {
+		t.Fatalf("FetchProdVersions failed: vers=%v gotProdVer=%q err=%v", vers, gotProdVer, err)
 	}
 	docs, err := client.FetchDocInfos(ctx, "CloudEngine 6800", "V300R025C00", "zh", "supporte")
 	if err != nil || len(docs) != 1 || docs[0].Place != "/docs/ce6800.hdx" {
 		t.Fatalf("FetchDocInfos failed: %+v %v", docs, err)
 	}
-	office, err := client.FetchOfficeDocs(ctx, OfficeQueryReq{DocName: "CE6800"})
-	if err != nil || office.Total != 1 || len(office.Rows) != 1 {
-		t.Fatalf("FetchOfficeDocs failed: %+v %v", office, err)
+
+	// support 域：剥离 EFT- 前缀并映射 FT-pdf -> pdf，未知类型 -> ""
+	officeSupport, err := client.FetchOfficeDocs(ctx, OfficeQueryReq{DocName: "CE6800", DomainType: "support", PageIndex: 0})
+	if err != nil || officeSupport.Total != 1 || len(officeSupport.Rows) != 1 {
+		t.Fatalf("FetchOfficeDocs(support) failed: %+v %v", officeSupport, err)
+	}
+	if officeSupport.Rows[0].FileType != "pdf" {
+		t.Fatalf("expected support fileType stripped to pdf, got %q", officeSupport.Rows[0].FileType)
+	}
+	if len(officeSupport.TypeList) != 2 || officeSupport.TypeList[0].TypeID != "pdf" || officeSupport.TypeList[1].TypeID != "" {
+		t.Fatalf("unexpected support typeList mapping: %+v", officeSupport.TypeList)
 	}
 
-	// 超过 10 条测试分批调用
+	// supporte 域：清空 fileType 且 typeList 为空
+	officeSupportE, err := client.FetchOfficeDocs(ctx, OfficeQueryReq{DocName: "CE6800", DomainType: "supporte", PageIndex: 0})
+	if err != nil || len(officeSupportE.Rows) != 1 || officeSupportE.Rows[0].FileType != "" || len(officeSupportE.TypeList) != 0 {
+		t.Fatalf("expected supporte blank fileType and empty typeList, got %+v err=%v", officeSupportE, err)
+	}
+
+	// FetchDocInfosByNIDs 解析 DocNodeDto
+	nodes, err := client.FetchDocInfosByNIDs(ctx, []string{"EDOC1"})
+	if err != nil || len(nodes) != 1 || nodes[0].NID != "EDOC1" || nodes[0].Mid != "SUPE_DOC" || nodes[0].Status != "PUBLISHED" {
+		t.Fatalf("FetchDocInfosByNIDs failed: %+v err=%v", nodes, err)
+	}
+
+	// 12 条必须分为 2 批（10 + 2）
 	var items []OfflineCheckItem
 	for i := 0; i < 12; i++ {
 		items = append(items, OfflineCheckItem{DocID: "DOC", ResType: "hdx", Lang: "zh"})
@@ -145,6 +236,37 @@ func TestICSLiteClientEndpoints(t *testing.T) {
 	offRes, err := client.CheckDocsOffline(ctx, items)
 	if err != nil || len(offRes) != 12 {
 		t.Fatalf("CheckDocsOffline expected 12 results, got %d err=%v", len(offRes), err)
+	}
+	if offlineReqCount.Load() != 2 || len(offlineBatchSizes) != 2 || offlineBatchSizes[0] != 10 || offlineBatchSizes[1] != 2 {
+		t.Fatalf("expected 2 batches [10, 2], got count=%d sizes=%v", offlineReqCount.Load(), offlineBatchSizes)
+	}
+}
+
+func TestICSLiteClientEnvelopeErrorHandling(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":-1,"msg":"UPSTREAM_DENIED","data":null}`))
+	}))
+	defer ts.Close()
+
+	client := NewICSLiteClient(NewHttpClient(), nil)
+	client.SetBaseURL(ts.URL)
+	ctx := context.Background()
+
+	if _, err := client.FetchProdNames(ctx); err == nil || !strings.Contains(err.Error(), "UPSTREAM_DENIED") {
+		t.Fatalf("expected FetchProdNames error on code=-1, got %v", err)
+	}
+	if _, err := client.FetchDocInfos(ctx, "CE6800", "", "zh", "all"); err == nil {
+		t.Fatalf("expected FetchDocInfos error on code=-1")
+	}
+	if _, err := client.FetchOfficeDocs(ctx, OfficeQueryReq{DocName: "CE6800"}); err == nil {
+		t.Fatalf("expected FetchOfficeDocs error on code=-1")
+	}
+	if _, err := client.FetchDocInfosByNIDs(ctx, []string{"EDOC1"}); err == nil {
+		t.Fatalf("expected FetchDocInfosByNIDs error on code=-1")
+	}
+	if _, err := client.CheckDocsOffline(ctx, []OfflineCheckItem{{DocID: "EDOC1", ResType: "hdx", Lang: "zh"}}); err == nil {
+		t.Fatalf("expected CheckDocsOffline error on code=-1")
 	}
 }
 

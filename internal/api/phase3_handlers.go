@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -153,7 +154,103 @@ func (h *ServerHandler) GetHOUPVersions(c *gin.Context) {
 }
 
 func (h *ServerHandler) GetHOUPFiles(c *gin.Context) {
-	h.houpQueryPassthrough(c, func(q url.Values) (interface{}, error) { return h.houpClient.GetFiles(c.Request.Context(), q) })
+	if h.houpClient == nil {
+		fail(c, 500, "HOUP 客户端未初始化")
+		return
+	}
+	var req houp.SoftwareFileSearchReq
+	if c.Request.Method == http.MethodPost {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			fail(c, 400, "参数格式错误")
+			return
+		}
+	} else {
+		q := c.Request.URL.Query()
+		req = houp.SoftwareFileSearchReq{
+			Domain:        q.Get("domain"),
+			ProductID:     q.Get("productId"),
+			VersionID:     q.Get("versionId"),
+			VersionName:   q.Get("versionName"),
+			ProductLineID: q.Get("productLineId"),
+			ProductName:   q.Get("productName"),
+		}
+	}
+	raw, err := h.houpClient.GetFiles(c.Request.Context(), req)
+	if err != nil {
+		fail(c, 502, err.Error())
+		return
+	}
+	success(c, raw)
+}
+
+func (h *ServerHandler) ApplyHOUPSoftwareFile(c *gin.Context) {
+	if h.houpClient == nil {
+		fail(c, 500, "HOUP 客户端未初始化")
+		return
+	}
+	var req houp.SoftwareApplyReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, 400, "参数格式错误")
+		return
+	}
+	raw, err := h.houpClient.ApplySoftwareFile(c.Request.Context(), req)
+	if err != nil {
+		fail(c, 502, err.Error())
+		return
+	}
+	success(c, raw)
+}
+
+func (h *ServerHandler) GetHOUPApplyFiles(c *gin.Context) {
+	if h.houpClient == nil {
+		fail(c, 500, "HOUP 客户端未初始化")
+		return
+	}
+	var req struct {
+		Domain   string `json:"domain"`
+		ApplyNum string `json:"applyNum"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.ApplyNum) == "" {
+		fail(c, 400, "applyNum 不能为空")
+		return
+	}
+	raw, err := h.houpClient.GetApplyFiles(c.Request.Context(), req.Domain, req.ApplyNum)
+	if err != nil {
+		fail(c, 502, err.Error())
+		return
+	}
+	success(c, raw)
+}
+
+func (h *ServerHandler) GetHOUPApplyList(c *gin.Context) {
+	if h.houpClient == nil {
+		fail(c, 500, "HOUP 客户端未初始化")
+		return
+	}
+	raw, err := h.houpClient.GetApplyList(c.Request.Context(), c.DefaultQuery("domain", "2"))
+	if err != nil {
+		fail(c, 502, err.Error())
+		return
+	}
+	success(c, raw)
+}
+
+func (h *ServerHandler) GetHOUPDocTypes(c *gin.Context) {
+	if h.houpClient == nil {
+		fail(c, 500, "HOUP 客户端未初始化")
+		return
+	}
+	var req houp.SoftwareDocTypeReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, 400, "参数格式错误")
+		return
+	}
+	raw, err := h.houpClient.GetDocumentTypes(c.Request.Context(), req)
+	if err != nil {
+		fail(c, 502, err.Error())
+		return
+	}
+	success(c, raw)
 }
 
 func (h *ServerHandler) GetHOUPSuggest(c *gin.Context) {
@@ -161,7 +258,14 @@ func (h *ServerHandler) GetHOUPSuggest(c *gin.Context) {
 		fail(c, 500, "HOUP 客户端未初始化")
 		return
 	}
-	raw, err := h.houpClient.Suggest(c.Request.Context(), c.Query("keyword"))
+	domain := c.DefaultQuery("domain", "2")
+	size := 0
+	if s := strings.TrimSpace(c.Query("size")); s != "" {
+		if v, err := strconv.Atoi(s); err == nil && v > 0 {
+			size = v
+		}
+	}
+	raw, err := h.houpClient.Suggest(c.Request.Context(), domain, c.Query("keyword"), size)
 	if err != nil {
 		fail(c, 502, err.Error())
 		return
@@ -346,6 +450,9 @@ func (h *ServerHandler) GetReaderTOC(c *gin.Context) {
 		fail(c, 404, err.Error())
 		return
 	}
+	if hp, hpErr := h.readerMgr.GetHomePage(c.Param("libId")); hpErr == nil && hp != "" {
+		c.Header("X-Reader-HomePage", hp)
+	}
 	success(c, nodes)
 }
 
@@ -360,8 +467,8 @@ func (h *ServerHandler) GetReaderAsset(c *gin.Context) {
 		c.String(http.StatusNotFound, err.Error())
 		return
 	}
-	// CSP 沙箱头防护离线 HTML 中的潜在脚本逃逸
-	c.Header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data:; frame-ancestors 'self'")
+	// CSP 沙箱头防护离线 HTML 中的潜在脚本逃逸（显式禁止脚本执行，与 iframe sandbox 对齐）
+	c.Header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data:; script-src 'none'; frame-ancestors 'self'")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Data(http.StatusOK, ct, data)
 }
@@ -378,15 +485,10 @@ func (h *ServerHandler) DiffReaderTOC(c *gin.Context) {
 		return
 	}
 	logger.Debug("API 执行离线文档库 TOC 对比", zap.String("libA", libA), zap.String("libB", libB))
-	tocA, err := h.readerMgr.GetTOC(libA)
+	diffRes, err := h.readerMgr.DiffLibraries(libA, libB)
 	if err != nil {
-		fail(c, 404, "读取 libA 失败: "+err.Error())
+		fail(c, 404, "对比离线文档库失败: "+err.Error())
 		return
 	}
-	tocB, err := h.readerMgr.GetTOC(libB)
-	if err != nil {
-		fail(c, 404, "读取 libB 失败: "+err.Error())
-		return
-	}
-	success(c, reader.DiffTOC(tocA, tocB))
+	success(c, diffRes)
 }

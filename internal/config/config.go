@@ -18,12 +18,12 @@ type Config struct {
 	Port               int    `json:"port"`
 	DownloadDir        string `json:"downloadDir"`
 	MaxConcurrent      int    `json:"maxConcurrent"`
-	FileThreads        int    `json:"fileThreads"`       // 单文件多线程数 1-32，默认 1
-	CrawlerThreads     int    `json:"crawlerThreads"`    // 爬虫并发线程数 1-32，默认 8
+	FileThreads        int    `json:"fileThreads"`    // 单文件多线程数 1-32，默认 1
+	CrawlerThreads     int    `json:"crawlerThreads"` // 爬虫并发线程数 1-32，默认 8
 	RequestDelayMs     int    `json:"requestDelayMs"`
 	CustomCookie       string `json:"customCookie"`
 	AutoSyncCategories bool   `json:"autoSyncCategories"`
-	LogLevel           string `json:"logLevel"`          // debug | info | warn | error
+	LogLevel           string `json:"logLevel"` // debug | info | warn | error
 	DBPath             string `json:"dbPath"`
 	RateLimitKBps      int    `json:"rateLimitKbps"`     // 全局限速 KB/s，0 不限速
 	EnableCPUThrottle  bool   `json:"enableCpuThrottle"` // CPU >70% 自动退避
@@ -39,13 +39,56 @@ var (
 	configLock   sync.RWMutex
 )
 
+const dataRootDirName = "HWDDGoData"
+
+// ResolveDataRootDir 解析应用数据根目录 HWDDGoData。
+//
+// 规则：
+//  1. 当前工作目录下已存在 ./HWDDGoData 时直接使用（开发/测试/便携运行）；
+//  2. 可执行文件位于临时目录或 go-build 目录时使用 ./HWDDGoData（go run/go test）；
+//  3. 其余情况使用 <exeDir>/HWDDGoData，避免通过浏览器 HWToolICSLite:// 协议
+//     拉起时工作目录被 Chrome/Edge 改成其他路径而找不到数据目录。
+func ResolveDataRootDir() string {
+	cwdRoot := filepath.Join(".", dataRootDirName)
+	if _, err := os.Stat(cwdRoot); err == nil {
+		return cwdRoot
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return cwdRoot
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	exeDir := filepath.Dir(exePath)
+	if isTempOrGoBuildDir(exeDir) {
+		return cwdRoot
+	}
+	return filepath.Join(exeDir, dataRootDirName)
+}
+
+// isTempOrGoBuildDir 判断目录是否位于系统临时目录或 go-build 构建目录。
+func isTempOrGoBuildDir(dir string) bool {
+	lower := strings.ToLower(filepath.Clean(dir))
+	if strings.Contains(lower, "go-build") {
+		return true
+	}
+	tempDir := strings.ToLower(filepath.Clean(os.TempDir()))
+	if tempDir != "" && tempDir != "." {
+		if lower == tempDir || strings.HasPrefix(lower, tempDir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 // InitConfig 初始化全局配置
 func InitConfig(repo *store.Repository) Config {
 	configLock.Lock()
 	defer configLock.Unlock()
 
-	// 数据根目录为 HWDDGoData
-	dataRootDir := filepath.Join(".", "HWDDGoData")
+	// 数据根目录为 HWDDGoData（基于可执行文件位置解析，兼容协议拉起时的任意 CWD）
+	dataRootDir := ResolveDataRootDir()
 	defaultDownloadDir := filepath.Join(dataRootDir, "Downloads")
 	if abs, err := filepath.Abs(defaultDownloadDir); err == nil {
 		defaultDownloadDir = abs
@@ -157,10 +200,12 @@ func UpdateConfig(repo *store.Repository, maxConcurrent, delayMs int, cookie str
 		repo.SetSetting("request_delay_ms", strconv.Itoa(delayMs))
 	}
 	GlobalConfig.CustomCookie = cookie
-	if enc, err := auth.EncryptSecret(cookie); err == nil {
+	if cookie == "" {
+		repo.SetSetting("custom_cookie", "")
+	} else if enc, err := auth.EncryptSecret(cookie); err == nil {
 		repo.SetSetting("custom_cookie", enc)
 	} else {
-		repo.SetSetting("custom_cookie", cookie)
+		logger.Error("加密 custom_cookie 失败，拒绝明文落盘并保留原有持久化值", zap.Error(err))
 	}
 
 	GlobalConfig.AutoSyncCategories = autoSync
