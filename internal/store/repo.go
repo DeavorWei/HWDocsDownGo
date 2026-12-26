@@ -1,8 +1,10 @@
 package store
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -18,7 +20,8 @@ func calcBaseGroupKey(name, docType string) string {
 }
 
 type Repository struct {
-	db *gorm.DB
+	db    *gorm.DB
+	favMu sync.Mutex
 }
 
 func NewRepository(db *gorm.DB) *Repository {
@@ -508,8 +511,9 @@ func (r *Repository) fillHasLocalOlderVersion(docs []Document) {
 
 		if docs[i].IsNewVersion {
 			if dlist, ok := downloadedGroupMap[pKey]; ok {
+				curInfo := toVerInfo(docs[i])
 				for _, dl := range dlist {
-					if dl.NID != docs[i].NID || (dl.PublishDate != "" && dl.PublishDate < docs[i].PublishDate) {
+					if dl.NID != docs[i].NID || version.CompareDocVersion(toVerInfo(dl), curInfo) < 0 {
 						docs[i].HasLocalOlderVersion = true
 						break
 					}
@@ -812,7 +816,8 @@ func (r *Repository) SyncLocalLibraries(libs []LocalLibrary) error {
 			DoUpdates: clause.AssignmentColumns([]string{
 				"file_path", "file_name", "file_size", "mod_time", "format",
 				"lib_id", "lib_name", "lib_version", "lib_type", "project_id",
-				"product_name", "product_version", "issue_date", "lang",
+				"product_name", "product_version", "product_version_id", "upgrade_type",
+				"issue_date", "lang",
 				"customer_name", "home_page", "auto_update_to_me", "auto_update_from_me",
 				"matched_nid", "updated_at",
 			}),
@@ -975,11 +980,43 @@ func (r *Repository) SaveCertificate(cert *Certificate) error {
 	}).Create(cert).Error
 }
 
-// AddFavorite 添加或更新收藏文档
+const MaxFavoriteDocs = 200
+
+// AddFavorite 添加或更新收藏文档（新增时在互斥锁与事务内原子校验 200 条上限）
 func (r *Repository) AddFavorite(fav *FavoriteDoc) error {
-	return r.db.Clauses(clause.OnConflict{
-		UpdateAll: true,
-	}).Create(fav).Error
+	if fav == nil || strings.TrimSpace(fav.NID) == "" {
+		return fmt.Errorf("收藏文档 NID 不能为空")
+	}
+	r.favMu.Lock()
+	defer r.favMu.Unlock()
+
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		var existing int64
+		if err := tx.Model(&FavoriteDoc{}).Where("nid = ?", fav.NID).Count(&existing).Error; err != nil {
+			return err
+		}
+		if existing == 0 {
+			var total int64
+			if err := tx.Model(&FavoriteDoc{}).Count(&total).Error; err != nil {
+				return err
+			}
+			if total >= MaxFavoriteDocs {
+				return fmt.Errorf("收藏文档数量已达上限 (%d 条)，请先清理后再添加", MaxFavoriteDocs)
+			}
+		}
+		return tx.Clauses(clause.OnConflict{
+			UpdateAll: true,
+		}).Create(fav).Error
+	})
+}
+
+// HasFavorite 检查文档是否已收藏
+func (r *Repository) HasFavorite(nid string) bool {
+	var cnt int64
+	if err := r.db.Model(&FavoriteDoc{}).Where("nid = ?", strings.TrimSpace(nid)).Count(&cnt).Error; err != nil {
+		return false
+	}
+	return cnt > 0
 }
 
 // RemoveFavorite 取消收藏文档
@@ -994,7 +1031,7 @@ func (r *Repository) GetAllFavorites() ([]FavoriteDoc, error) {
 	return list, err
 }
 
-// UpdateLocalLibraryUpgradeStatus 更新本地文档库升级检测状态
+// UpdateLocalLibraryUpgradeStatus 更新本地文档库升级与下线检测状态（全字段兼容接口）
 func (r *Repository) UpdateLocalLibraryUpgradeStatus(id string, hasUpgrade bool, latestVer, latestURL string, isOffline bool) error {
 	return r.db.Model(&LocalLibrary{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"has_upgrade":           hasUpgrade,
@@ -1003,6 +1040,38 @@ func (r *Repository) UpdateLocalLibraryUpgradeStatus(id string, hasUpgrade bool,
 		"is_offline":            isOffline,
 		"updated_at":            time.Now(),
 	}).Error
+}
+
+// UpdateLocalLibraryUpgradeOnly 仅更新本地文档库升级状态字段，避免与下线巡检任务相互覆盖
+func (r *Repository) UpdateLocalLibraryUpgradeOnly(id string, hasUpgrade bool, latestVer, latestURL string) error {
+	return r.db.Model(&LocalLibrary{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"has_upgrade":           hasUpgrade,
+		"latest_online_version": latestVer,
+		"latest_download_url":   latestURL,
+		"updated_at":            time.Now(),
+	}).Error
+}
+
+// UpdateLocalLibraryOfflineOnly 仅更新本地文档库下线状态字段，避免与升级巡检任务相互覆盖
+func (r *Repository) UpdateLocalLibraryOfflineOnly(id string, isOffline bool) error {
+	return r.db.Model(&LocalLibrary{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"is_offline": isOffline,
+		"updated_at": time.Now(),
+	}).Error
+}
+
+// UpdateFavoriteLatestStatus 仅更新收藏文档的最新版本状态字段，避免整行覆写丢失并发修改
+func (r *Repository) UpdateFavoriteLatestStatus(nid string, hasNew bool, latestVer, downloadURL, latestBrowseURL string) error {
+	updates := map[string]interface{}{
+		"has_new_version":   hasNew,
+		"latest_version":    latestVer,
+		"latest_browse_url": latestBrowseURL,
+		"updated_at":        time.Now(),
+	}
+	if hasNew && strings.TrimSpace(downloadURL) != "" {
+		updates["download_url"] = downloadURL
+	}
+	return r.db.Model(&FavoriteDoc{}).Where("nid = ?", nid).Updates(updates).Error
 }
 
 // BackupSQLite 使用 SQLite VACUUM INTO 执行无锁热备份

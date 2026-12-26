@@ -164,10 +164,12 @@ func main() {
 	verifier := verify.NewVerifier(filepath.Join(dataRootDir, "verify"))
 	readerMgr := reader.NewReaderManager(repo)
 	scheduler := schedule.NewScheduler(repo, icsLiteClient, verifier.CRL, filepath.Join(dataRootDir, "backups"))
+	scheduler.SetHOUPCertManager(houpCertMgr)
 	scheduler.Start(appCtx)
 
 	downManager := downloader.NewDownloadManager(repo, docCrawler)
 	downManager.SetAuthProvider(uniportalAuth)
+	downManager.SetVerifier(verifier)
 	downManager.SetTLSConfigProvider(func(host string) *tls.Config {
 		if strings.Contains(host, "houp.huawei.com") {
 			return houpCertMgr.GetTLSConfig()

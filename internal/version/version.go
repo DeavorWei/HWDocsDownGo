@@ -3,6 +3,7 @@ package version
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +17,8 @@ var (
 	reDOT        = regexp.MustCompile(`^(?i)\d{1,4}\.\d{1,4}(\.[a-zA-Z0-9-]{1,14})?(\.[a-zA-Z0-9]{1,8})?$`)
 	reLibDraft   = regexp.MustCompile(`^Draft [A-Z]$`)
 	reLibDigital = regexp.MustCompile(`^([0-9][1-9]|[1-9][0-9])$`)
-	reGPI        = regexp.MustCompile(`(?i)\(GPI\)`)
+	// 对齐 ICSLite HdxLibUpgradeUtils.LIB_NAME_CONTAIN_GPI_PATTERN = Pattern.compile("(?=(GPI))", CASE_INSENSITIVE)
+	reGPI = regexp.MustCompile(`(?i)GPI`)
 
 	// 用于从文档标题中提取与剥离版本号
 	reExtractVRC = regexp.MustCompile(`(?i)V\d{3}R\d{3}(?:C\d{2}(?:&C\d{2})*|[,&\s]*[CB]\d+)*(?:SP[HC]\d+)?`)
@@ -29,7 +31,7 @@ var (
 	reStripTrailingRev  = regexp.MustCompile(`\s+(?:Draft\s+[A-Z]|\d{2})$`)
 )
 
-// AutoUpdateLevel 对应 ICSLite HdxAutoUpdate 枚举
+// AutoUpdateLevel 对应 ICSLite HdxAutoUpdate 枚举（严格对齐 HdxAutoUpdate.java:11-14）
 type AutoUpdateLevel struct {
 	Level     string
 	Weight    int
@@ -40,10 +42,10 @@ type AutoUpdateLevel struct {
 var (
 	AutoUpdate0   = AutoUpdateLevel{Level: "0", Weight: 0, VRCOffset: -1, RCLOffset: -1}
 	AutoUpdate1   = AutoUpdateLevel{Level: "1", Weight: 1, VRCOffset: -1, RCLOffset: -1}
-	AutoUpdateV   = AutoUpdateLevel{Level: "V", Weight: 2, VRCOffset: 3, RCLOffset: -1}
-	AutoUpdateR   = AutoUpdateLevel{Level: "R", Weight: 3, VRCOffset: 7, RCLOffset: 3}
-	AutoUpdateC   = AutoUpdateLevel{Level: "C", Weight: 4, VRCOffset: 10, RCLOffset: 5}
-	AutoUpdateL   = AutoUpdateLevel{Level: "L", Weight: 5, VRCOffset: -1, RCLOffset: 9}
+	AutoUpdateV   = AutoUpdateLevel{Level: "V", Weight: 2, VRCOffset: 0, RCLOffset: -1}
+	AutoUpdateR   = AutoUpdateLevel{Level: "R", Weight: 3, VRCOffset: 4, RCLOffset: 0}
+	AutoUpdateC   = AutoUpdateLevel{Level: "C", Weight: 4, VRCOffset: 8, RCLOffset: 4}
+	AutoUpdateL   = AutoUpdateLevel{Level: "L", Weight: 5, VRCOffset: -1, RCLOffset: 7}
 	AutoUpdateP   = AutoUpdateLevel{Level: "P", Weight: 6, VRCOffset: -1, RCLOffset: -1}
 	AutoUpdateALL = AutoUpdateLevel{Level: "ALL", Weight: 7, VRCOffset: -1, RCLOffset: -1}
 )
@@ -81,14 +83,20 @@ func maxWeightAutoUpdate(a, b AutoUpdateLevel) AutoUpdateLevel {
 
 // DocVersionInfo 参与三级复合比较与升级判定的文档版本元数据
 type DocVersionInfo struct {
+	Format           string // HDX | HWICS（空值默认按 HDX 处理）
 	LibName          string
 	LibID            string
+	ProductName      string
 	ProductVersion   string
+	ProductVersionID string
 	LibVersion       string
+	Lang             string
 	IssueDate        string
 	PublishTime      string
 	AutoUpdateFromMe string
 	AutoUpdateToMe   string
+	UpgradeType      string // HWICS 升级类型：0=禁止升级, 1=普通升级, 2=终态/里程碑包(截断), 3=全量升级
+	DownloadURL      string
 }
 
 // IsVRC 判断是否为 VRC 版本号（如 V300R025C00、V200R021C00&C10、V200R005SPH019）
@@ -292,14 +300,10 @@ func CompareDOT(a, b string) (int, error) {
 func compareDotThirdSegment(a, b string) int {
 	ua := strings.ToUpper(a)
 	ub := strings.ToUpper(b)
-	minLen := len(ua)
-	if len(ub) < minLen {
-		minLen = len(ub)
-	}
-	i := 0
-	for i < minLen {
-		ca := rune(ua[i])
-		cb := rune(ub[i])
+	ia, ib := 0, 0
+	for ia < len(ua) && ib < len(ub) {
+		ca := rune(ua[ia])
+		cb := rune(ub[ib])
 		aDigit := unicode.IsDigit(ca)
 		bDigit := unicode.IsDigit(cb)
 		if (aDigit && unicode.IsLetter(cb)) || (unicode.IsLetter(ca) && bDigit) {
@@ -309,29 +313,25 @@ func compareDotThirdSegment(a, b string) int {
 			if ca != cb {
 				return 0
 			}
-			i++
+			ia++
+			ib++
 			continue
 		}
 		if aDigit && bDigit {
-			na, lenA := readSeqInt(ua, i)
-			nb, lenB := readSeqInt(ub, i)
+			na, lenA := readSeqInt(ua, ia)
+			nb, lenB := readSeqInt(ub, ib)
 			if na != nb {
 				if na > nb {
 					return 1
 				}
 				return -1
 			}
-			step := lenA
-			if lenB > step {
-				step = lenB
-			}
-			if step == 0 {
-				step = 1
-			}
-			i += step
+			ia += lenA
+			ib += lenB
 			continue
 		}
-		i++
+		ia++
+		ib++
 	}
 	return 0
 }
@@ -405,7 +405,7 @@ func ExtractProductVersion(name string) string {
 	return ""
 }
 
-// NormalizeProductVersion 从 versionName 和 docName 中提取标准化纯版本号（修复如 "S3700&S5700 V600R026C00" 无法直接匹配 IsVRC 的问题）
+// NormalizeProductVersion 从 versionName 和 docName 中提取标准化纯版本号
 func NormalizeProductVersion(versionName, docName string) string {
 	v := strings.TrimSpace(versionName)
 	if v != "" {
@@ -432,7 +432,11 @@ func StripVersionAndFormat(name, docType string) string {
 	return strings.TrimSpace(clean) + "::" + docType
 }
 
-// compareTimeString 比较时间/日期字符串（支持 YYYY-MM-DD 与 YYYY-MM-DD HH:MM:SS 及 RFC3339）
+// CompareTimeString 比较时间/日期字符串（支持 YYYY-MM-DD 与 YYYY-MM-DD HH:MM:SS 及 RFC3339）
+func CompareTimeString(a, b string) int {
+	return compareTimeString(a, b)
+}
+
 func compareTimeString(a, b string) int {
 	ta, okA := parseFlexTime(a)
 	tb, okB := parseFlexTime(b)
@@ -459,6 +463,8 @@ func parseFlexTime(s string) (time.Time, bool) {
 		"2006/01/02 15:04:05",
 		"2006-01-02",
 		"2006/01/02",
+		"2006-1-2",
+		"2006/1/2",
 	}
 	for _, layout := range layouts {
 		if t, err := time.Parse(layout, s); err == nil {
@@ -492,20 +498,33 @@ func CompareDocVersion(a, b DocVersionInfo) int {
 	return compareTimeString(dateA, dateB)
 }
 
+// compareSPC 对齐 HdxLibUpgradeUtils.compareSpcVersion：在原始 version 上定位 SPC 索引，再归一化 VRC 比对主干
 func compareSPC(localVer, onlineVer string) (int, error) {
-	if strings.TrimSpace(localVer) == "" || strings.TrimSpace(onlineVer) == "" {
+	lv := strings.TrimSpace(localVer)
+	ov := strings.TrimSpace(onlineVer)
+	if lv == "" || ov == "" {
 		return 0, fmt.Errorf("empty version for SPC comparison")
 	}
-	normA, normB := localVer, onlineVer
-	if IsVRC(localVer) && IsVRC(onlineVer) {
-		normA = NormalizeVRC(localVer)
-		normB = NormalizeVRC(onlineVer)
-	}
-	spcIdx := strings.Index(strings.ToUpper(normA), "SPC")
+	spcIdx := strings.Index(strings.ToUpper(lv), "SPC")
 	if spcIdx == -1 {
-		spcIdx = len(normA)
+		spcIdx = len(lv)
 	}
-	for i := 0; i < spcIdx && i < len(normB); i++ {
+	normA, normB := lv, ov
+	if IsVRC(lv) && IsVRC(ov) {
+		normA = NormalizeVRC(lv)
+		normB = NormalizeVRC(ov)
+	}
+	limit := spcIdx
+	if len(normA) < limit {
+		limit = len(normA)
+	}
+	if len(normB) < limit {
+		limit = len(normB)
+	}
+	if limit == 0 {
+		return 0, fmt.Errorf("empty normalized version before SPC: %s vs %s", localVer, onlineVer)
+	}
+	for i := 0; i < limit; i++ {
 		if normA[i] != normB[i] {
 			return 0, fmt.Errorf("main version before SPC differs: %s vs %s", localVer, onlineVer)
 		}
@@ -513,34 +532,42 @@ func compareSPC(localVer, onlineVer string) (int, error) {
 	return 0, nil
 }
 
-// CanAutoUpgrade 判断 online 是否是 local 的合规自动升级目标（对齐 ICSLite HdxLibUpgradeUtils）
+func normalizeDocFormat(f string) string {
+	u := strings.ToUpper(strings.TrimSpace(f))
+	if u == "HWICS" || u == "ICS" {
+		return "HWICS"
+	}
+	return "HDX"
+}
+
+// CanAutoUpgrade 判断 online 是否是 local 的合规 HDX 自动升级目标（严格对齐 ICSLite HdxLibUpgradeUtils）
 func CanAutoUpgrade(local, online DocVersionInfo) (bool, error) {
-	// 1. (GPI) 定制文档隔离校验
+	// 0. 同格式校验（HDX 与 HWICS 不得跨格式互升）
+	if normalizeDocFormat(local.Format) != normalizeDocFormat(online.Format) {
+		return false, fmt.Errorf("format family mismatch: %q vs %q", local.Format, online.Format)
+	}
+
+	// 1. GPI 定制文档隔离校验（大小写不敏感匹配任意 GPI）
 	if reGPI.MatchString(local.LibName) != reGPI.MatchString(online.LibName) {
 		return false, fmt.Errorf("GPI customization mismatch: %q vs %q", local.LibName, online.LibName)
 	}
 
+	// 2. 拒绝空白或 "0" 的 autoUpdate 策略（绝不静默回退为 ALL）
 	fromMe := strings.ToUpper(strings.TrimSpace(local.AutoUpdateFromMe))
 	toMe := strings.ToUpper(strings.TrimSpace(online.AutoUpdateToMe))
-	if fromMe == "" {
-		fromMe = "ALL"
-	}
-	if toMe == "" {
-		toMe = "ALL"
+	if fromMe == "" || toMe == "" || fromMe == "0" || toMe == "0" {
+		return false, fmt.Errorf("autoUpdate disabled or missing: fromMe=%q toMe=%q", fromMe, toMe)
 	}
 
-	// 2. 其中一方为 ALL 而另一方不是时拒绝跨级混升
+	// 3. 其中一方为 ALL 而另一方不是时拒绝跨级混升
 	if (fromMe == "ALL") != (toMe == "ALL") {
 		return false, fmt.Errorf("autoUpdate ALL mismatch: fromMe=%s toMe=%s", fromMe, toMe)
 	}
 
 	var prodCmp int
 	if fromMe == "ALL" && toMe == "ALL" {
-		if c, err := CompareProductVersion(local.ProductVersion, online.ProductVersion); err == nil {
-			prodCmp = c
-		} else {
-			prodCmp = 0
-		}
+		// 对齐 HdxLibUpgradeUtils.java:105：双方均为 ALL 时返回 prodCmp = 0，由同 LibID + 更高 LibVersion 判定
+		prodCmp = 0
 	} else if fromMe == "1" && toMe == "1" {
 		if _, err := compareSPC(local.ProductVersion, online.ProductVersion); err != nil {
 			return false, err
@@ -584,18 +611,162 @@ func CanAutoUpgrade(local, online DocVersionInfo) (bool, error) {
 		return true, nil
 	}
 	if prodCmp == 0 {
-		if local.LibID != "" && online.LibID != "" && local.LibID != online.LibID {
+		// 严格要求 LibID 一致（若任一方带 LibID 则必须相等），且不以 IssueDate 覆盖相等的合法 LibVersion
+		localID := strings.TrimSpace(local.LibID)
+		onlineID := strings.TrimSpace(online.LibID)
+		if (localID != "" || onlineID != "") && localID != onlineID {
 			return false, nil
 		}
-		if libCmp, err := CompareLibVersion(local.LibVersion, online.LibVersion); err == nil {
-			if libCmp < 0 {
-				return true, nil
-			}
-			if libCmp > 0 {
-				return false, nil
-			}
+		libCmp, err := CompareLibVersion(local.LibVersion, online.LibVersion)
+		if err != nil {
+			return false, err
 		}
-		return compareTimeString(local.IssueDate, online.IssueDate) < 0, nil
+		return libCmp < 0, nil
 	}
 	return false, nil
+}
+
+func hwicsVersionFamily(prodVer string) string {
+	switch {
+	case IsVRC(prodVer):
+		return "VRC"
+	case IsDOT(prodVer):
+		return "DOT"
+	default:
+		return "OTHER"
+	}
+}
+
+func compareLibVersionAndDate(a, b DocVersionInfo) int {
+	if a.LibVersion != "" || b.LibVersion != "" {
+		if cmp, err := CompareLibVersion(a.LibVersion, b.LibVersion); err == nil && cmp != 0 {
+			return cmp
+		}
+	}
+	dateA := a.IssueDate
+	if dateA == "" {
+		dateA = a.PublishTime
+	}
+	dateB := b.IssueDate
+	if dateB == "" {
+		dateB = b.PublishTime
+	}
+	return compareTimeString(dateA, dateB)
+}
+
+// CanHWICSUpgrade 判断 online 是否是 local 的合规 HWICS 升级目标
+// 严格对齐 SeriesLibUtils.serialIcsString、LocalIcsLibFilter、OnlineHwicsNoUpgradeAttributeFilter 与 OnlineQueryConverter
+func CanHWICSUpgrade(local, online DocVersionInfo) (bool, error) {
+	if normalizeDocFormat(local.Format) != "HWICS" || normalizeDocFormat(online.Format) != "HWICS" {
+		return false, fmt.Errorf("not HWICS format pair: %q vs %q", local.Format, online.Format)
+	}
+	// 本地 UpgradeType == "0"（禁升）或 "2"（已达终态里程碑，LocalIcsLibFilter.addVersionList 排除）不可再升级
+	localUT := strings.TrimSpace(local.UpgradeType)
+	if localUT == "0" || localUT == "2" {
+		return false, fmt.Errorf("local HWICS upgradeType=%s disables auto-upgrade", localUT)
+	}
+	// 在线 UpgradeType 空白按 OnlineQueryConverter 映射为 "1"；"0" 与 "3" 按 OnlineHwicsNoUpgradeAttributeFilter 拒绝
+	onlineUT := strings.TrimSpace(online.UpgradeType)
+	if onlineUT == "" {
+		onlineUT = "1"
+	}
+	if onlineUT == "0" || onlineUT == "3" {
+		return false, fmt.Errorf("online HWICS upgradeType=%s cannot be auto-upgraded", onlineUT)
+	}
+	// 校验本地与在线 LibVersion 合法性（对齐 SeriesLibUtils.serialIcsString）
+	if strings.TrimSpace(local.LibVersion) != "" && !IsLibVersion(local.LibVersion) {
+		return false, fmt.Errorf("invalid HWICS local libVersion: %q", local.LibVersion)
+	}
+	if strings.TrimSpace(online.LibVersion) != "" && !IsLibVersion(online.LibVersion) {
+		return false, fmt.Errorf("invalid HWICS online libVersion: %q", online.LibVersion)
+	}
+	// 同系列校验（对齐 SeriesLibUtils.fetchGroupKey：ProductName + LibID/LibName + Lang）
+	localProd := strings.TrimSpace(local.ProductName)
+	onlineProd := strings.TrimSpace(online.ProductName)
+	if (localProd != "" || onlineProd != "") && !strings.EqualFold(localProd, onlineProd) {
+		return false, nil
+	}
+	localID := strings.TrimSpace(local.LibID)
+	onlineID := strings.TrimSpace(online.LibID)
+	if localID != "" || onlineID != "" {
+		if localID != onlineID {
+			return false, nil
+		}
+	} else if !strings.EqualFold(strings.TrimSpace(local.LibName), strings.TrimSpace(online.LibName)) {
+		return false, nil
+	}
+	localLang := strings.TrimSpace(local.Lang)
+	onlineLang := strings.TrimSpace(online.Lang)
+	if (localLang != "" || onlineLang != "") && !strings.EqualFold(localLang, onlineLang) {
+		return false, nil
+	}
+
+	// 版本族必须一致（VRC / DOT / OTHER，对齐 LocalIcsLibFilter 分组比较，防止跨族误升）
+	localFam := hwicsVersionFamily(local.ProductVersion)
+	onlineFam := hwicsVersionFamily(online.ProductVersion)
+	if localFam != onlineFam {
+		return false, fmt.Errorf("HWICS productVersion family mismatch: %s(%s) vs %s(%s)", local.ProductVersion, localFam, online.ProductVersion, onlineFam)
+	}
+	if localFam == "OTHER" {
+		return compareLibVersionAndDate(online, local) > 0, nil
+	}
+	return CompareDocVersion(online, local) > 0, nil
+}
+
+// SelectBestUpgradeCandidate 从候选列表中按 HDX/HWICS 规则筛选最优升级目标：
+// - HDX ALL/ALL：仅由 CanAutoUpgrade 过滤并按 CompareLibVersion 选优（对齐 OnlineHdxVersionCompareFilter/HdxLibUpgradeUtils）；
+// - HDX 其余模式：选择所有通过 CanAutoUpgrade 且严格更新的候选中版本最高者；
+// - HWICS：按版本升序排列所有通过 CanHWICSUpgrade 的候选，遇到 UpgradeType=="2"（终态里程碑包）时截断，否则取最高者。
+func SelectBestUpgradeCandidate(local DocVersionInfo, candidates []DocVersionInfo) (*DocVersionInfo, bool) {
+	isHWICS := normalizeDocFormat(local.Format) == "HWICS"
+	isHDXAllMode := !isHWICS && strings.EqualFold(strings.TrimSpace(local.AutoUpdateFromMe), "ALL")
+
+	var eligible []DocVersionInfo
+	for _, cand := range candidates {
+		var ok bool
+		if isHWICS {
+			ok, _ = CanHWICSUpgrade(local, cand)
+		} else if isHDXAllMode {
+			ok, _ = CanAutoUpgrade(local, cand)
+		} else {
+			if okUp, _ := CanAutoUpgrade(local, cand); okUp && CompareDocVersion(cand, local) > 0 {
+				ok = true
+			}
+		}
+		if ok {
+			eligible = append(eligible, cand)
+		}
+	}
+	if len(eligible) == 0 {
+		return nil, false
+	}
+
+	if isHDXAllMode {
+		sort.SliceStable(eligible, func(i, j int) bool {
+			if cmp, err := CompareLibVersion(eligible[i].LibVersion, eligible[j].LibVersion); err == nil && cmp != 0 {
+				return cmp < 0
+			}
+			return CompareDocVersion(eligible[i], eligible[j]) < 0
+		})
+	} else if isHWICS && hwicsVersionFamily(local.ProductVersion) == "OTHER" {
+		sort.SliceStable(eligible, func(i, j int) bool {
+			return compareLibVersionAndDate(eligible[i], eligible[j]) < 0
+		})
+	} else {
+		sort.SliceStable(eligible, func(i, j int) bool {
+			return CompareDocVersion(eligible[i], eligible[j]) < 0
+		})
+	}
+
+	if isHWICS {
+		// 对齐 HWICS 终态包（upgradeType == "2"）截断语义：不可跳过终态包直接升往更高版本
+		for i := range eligible {
+			if strings.TrimSpace(eligible[i].UpgradeType) == "2" {
+				best := eligible[i]
+				return &best, true
+			}
+		}
+	}
+	best := eligible[len(eligible)-1]
+	return &best, true
 }

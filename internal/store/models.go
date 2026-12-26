@@ -151,6 +151,8 @@ type LocalLibrary struct {
 	ProjectID           string    `gorm:"column:project_id;index" json:"projectId"`
 	ProductName         string    `gorm:"column:product_name;index" json:"productName"`
 	ProductVersion      string    `gorm:"column:product_version" json:"productVersion"`
+	ProductVersionID    string    `gorm:"column:product_version_id" json:"productVersionId"`
+	UpgradeType         string    `gorm:"column:upgrade_type" json:"upgradeType"`
 	IssueDate           string    `gorm:"column:issue_date" json:"issueDate"`
 	Lang                string    `gorm:"column:lang;index" json:"lang"`
 	CustomerName        string    `gorm:"column:customer_name" json:"customerName"`
@@ -179,7 +181,7 @@ type Certificate struct {
 	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
-// FavoriteDoc 收藏文档与自动更新订阅
+// FavoriteDoc 收藏文档与自动更新订阅（对齐 ICSLite Favorite 字段）
 type FavoriteDoc struct {
 	NID            string    `gorm:"primaryKey;column:nid" json:"nid"`
 	DocName        string    `gorm:"column:doc_name" json:"docName"`
@@ -187,12 +189,19 @@ type FavoriteDoc struct {
 	ProductVersion string    `gorm:"column:product_version" json:"productVersion"`
 	LibID          string    `gorm:"column:lib_id;index" json:"libId"`
 	LibVersion     string    `gorm:"column:lib_version" json:"libVersion"`
+	LibType        string    `gorm:"column:lib_type" json:"libType"`
+	ProjectID      string    `gorm:"column:project_id" json:"projectId"`
+	IssueDate      string    `gorm:"column:issue_date" json:"issueDate"`
+	FavoriteV      string    `gorm:"column:favorite_v" json:"favoriteV"`
+	BrowseURL      string    `gorm:"column:browse_url" json:"browseUrl"`
+	RelativePath   string    `gorm:"column:relative_path" json:"relativePath"`
 	Lang           string    `gorm:"column:lang" json:"lang"`
 	DownloadURL    string    `gorm:"column:download_url" json:"downloadUrl"`
-	AutoUpdate     bool      `gorm:"column:auto_update;default:true" json:"autoUpdate"`
-	HasNewVersion  bool      `gorm:"column:has_new_version;default:false" json:"hasNewVersion"`
-	LatestVersion  string    `gorm:"column:latest_version" json:"latestVersion"`
-	CreatedAt      time.Time `json:"createdAt"`
+	AutoUpdate      bool      `gorm:"column:auto_update;default:true" json:"autoUpdate"`
+	HasNewVersion   bool      `gorm:"column:has_new_version;default:false" json:"hasNewVersion"`
+	LatestVersion   string    `gorm:"column:latest_version" json:"latestVersion"`
+	LatestBrowseURL string    `gorm:"column:latest_browse_url" json:"latestBrowseUrl"`
+	CreatedAt       time.Time `json:"createdAt"`
 	UpdatedAt      time.Time `json:"updatedAt"`
 }
 

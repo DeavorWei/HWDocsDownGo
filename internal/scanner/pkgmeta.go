@@ -30,6 +30,7 @@ type LocalPackageMeta struct {
 	ProductID        string
 	ProductName      string
 	ProductVersion   string
+	ProductVersionID string
 	IssueDate        string
 	Lang             string
 	CustomerName     string
@@ -180,10 +181,11 @@ func parseHWICSZip(zr *zip.Reader) (*LocalPackageMeta, error) {
 		LibName:        strings.TrimSpace(p.ResourceLibName),
 		LibVersion:     strings.TrimSpace(p.ResourceLibVersion),
 		ProjectID:      strings.TrimSpace(p.ProjectID),
-		ProductID:      strings.TrimSpace(p.ProductID),
-		ProductName:    strings.TrimSpace(p.ProductName),
-		ProductVersion: strings.TrimSpace(p.ProductVersion),
-		IssueDate:      strings.TrimSpace(p.IssueDate),
+		ProductID:        strings.TrimSpace(p.ProductID),
+		ProductName:      strings.TrimSpace(p.ProductName),
+		ProductVersion:   strings.TrimSpace(p.ProductVersion),
+		ProductVersionID: strings.TrimSpace(p.ProductVersionID),
+		IssueDate:        strings.TrimSpace(p.IssueDate),
 		Lang:           strings.TrimSpace(p.Language),
 		UpgradeType:    strings.TrimSpace(p.UpgradeType),
 		HDXFlag:        strings.TrimSpace(p.HDX),
@@ -221,6 +223,8 @@ func (m *LocalPackageMeta) ToStoreLibrary(filePath string, fi os.FileInfo, match
 		ProjectID:        m.ProjectID,
 		ProductName:      m.ProductName,
 		ProductVersion:   m.ProductVersion,
+		ProductVersionID: m.ProductVersionID,
+		UpgradeType:      m.UpgradeType,
 		IssueDate:        m.IssueDate,
 		Lang:             m.Lang,
 		CustomerName:     m.CustomerName,

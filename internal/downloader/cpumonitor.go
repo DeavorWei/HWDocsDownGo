@@ -8,18 +8,19 @@ import (
 )
 
 const (
-	cpuThrottleHigh = 70.0
-	cpuThrottleLow  = 50.0
+	cpuThrottleHigh    = 70
+	cpuThrottleLow     = 50
+	cpuSampleWindowLen = 3
 )
 
-// CPUMonitor 系统 CPU 占用监控与退避器（>70% 触发退避，<50% 恢复）
+// CPUMonitor 系统 CPU 占用监控与退避器（对齐 ICSLite：1s 采样 3 次滑动平均，>70% 触发 1ms 协作让出，<50% 恢复）
 type CPUMonitor struct {
-	enabled    atomic.Bool
-	throttled  atomic.Bool
-	lastPct    atomic.Int64 // 保存 percentage * 100
-	startOnce  sync.Once
-	stopChan   chan struct{}
-	stopOnce   sync.Once
+	enabled   atomic.Bool
+	throttled atomic.Bool
+	lastPct   atomic.Int64 // 保存 percentage * 100
+	startOnce sync.Once
+	stopChan  chan struct{}
+	stopOnce  sync.Once
 }
 
 func NewCPUMonitor(enabled bool) *CPUMonitor {
@@ -55,7 +56,7 @@ func (m *CPUMonitor) WaitIfThrottled(ctx context.Context) error {
 	if !m.IsThrottled() {
 		return nil
 	}
-	timer := time.NewTimer(80 * time.Millisecond)
+	timer := time.NewTimer(1 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -69,10 +70,39 @@ func (m *CPUMonitor) CurrentUsage() float64 {
 	return float64(m.lastPct.Load()) / 100.0
 }
 
+func (m *CPUMonitor) recordSample(pct float64, window *[cpuSampleWindowLen]float64, count *int, idx *int) {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	window[*idx] = pct
+	*idx = (*idx + 1) % cpuSampleWindowLen
+	if *count < cpuSampleWindowLen {
+		*count++
+	}
+	var sum float64
+	for i := 0; i < *count; i++ {
+		sum += window[i]
+	}
+	avg := sum / float64(*count)
+	m.lastPct.Store(int64(avg * 100))
+	// 对齐 ICSLite CpuMonitorThread：每次采样均按当前窗口均值截断取整比较（严格 >70 限速，<50 恢复）
+	avgInt := int(avg)
+	if avgInt > cpuThrottleHigh {
+		m.throttled.Store(true)
+	} else if avgInt < cpuThrottleLow {
+		m.throttled.Store(false)
+	}
+}
+
 func (m *CPUMonitor) loop() {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	prevIdle, prevKernel, prevUser, ok := sampleCPUTimes()
+	var window [cpuSampleWindowLen]float64
+	var sampleCount, sampleIdx int
 	for {
 		select {
 		case <-m.stopChan:
@@ -93,18 +123,7 @@ func (m *CPUMonitor) loop() {
 				continue
 			}
 			pct := float64(dTotal-dIdle) / float64(dTotal) * 100.0
-			if pct < 0 {
-				pct = 0
-			}
-			if pct > 100 {
-				pct = 100
-			}
-			m.lastPct.Store(int64(pct * 100))
-			if pct >= cpuThrottleHigh {
-				m.throttled.Store(true)
-			} else if pct <= cpuThrottleLow {
-				m.throttled.Store(false)
-			}
+			m.recordSample(pct, &window, &sampleCount, &sampleIdx)
 		}
 	}
 }

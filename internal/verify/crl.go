@@ -1,9 +1,15 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	_ "embed"
+	"encoding/asn1"
+	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"math/big"
@@ -13,28 +19,75 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/proxy"
 )
 
-// CRLManager 管理华为官方 CRL 吊销列表下载、缓存与证书序列号核验
+//go:embed embedded_huawei.crl
+var embeddedHuaweiCRL []byte
+
+type revokedEntry struct {
+	Serial         *big.Int
+	RevocationTime time.Time
+	ReasonCode     int
+}
+
+// CRLManager 管理华为官方 CRL 吊销列表下载、内嵌兜底、签发者验签与按签发者+时间点核验吊销状态
 type CRLManager struct {
-	cachePath string
-	crlURL    string
-	mu        sync.RWMutex
-	revoked   map[string]bool
-	updatedAt time.Time
+	cachePath   string
+	crlURL      string
+	httpClient  *http.Client
+	rootCAs     *x509.CertPool
+	issuerCerts []*x509.Certificate
+
+	mu              sync.RWMutex
+	revokedByIssuer map[string]map[string]revokedEntry
+	revokedCount    int
+	updatedAt       time.Time
+	nextUpdate      time.Time
+	loadedFrom      string
+}
+
+func parseDefaultHuaweiRootCert() *x509.Certificate {
+	blk, _ := pem.Decode([]byte(HuaweiIntegrityRootCAG2PEM))
+	if blk == nil {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		return nil
+	}
+	return cert
 }
 
 func NewCRLManager(cacheDir string) *CRLManager {
 	if cacheDir == "" {
 		cacheDir = filepath.Join("HWDDGoData", "verify")
 	}
-	m := &CRLManager{
-		cachePath: filepath.Join(cacheDir, "huawei.crl"),
-		crlURL:    HuaweiCRLURL,
-		revoked:   make(map[string]bool),
+	var issuers []*x509.Certificate
+	if root := parseDefaultHuaweiRootCert(); root != nil {
+		issuers = append(issuers, root)
 	}
-	_ = m.loadFromDisk()
+	m := &CRLManager{
+		cachePath:       filepath.Join(cacheDir, "huawei.crl"),
+		crlURL:          HuaweiCRLURL,
+		issuerCerts:     issuers,
+		revokedByIssuer: make(map[string]map[string]revokedEntry),
+	}
+	if err := m.loadFromDisk(); err != nil {
+		// 磁盘缓存不存在或解析失败时，回退至打包内置的华为官方 libsign_crls.crl
+		if len(embeddedHuaweiCRL) > 0 {
+			if eErr := m.LoadCRLBytes(embeddedHuaweiCRL); eErr == nil {
+				m.mu.Lock()
+				m.loadedFrom = "embedded"
+				m.mu.Unlock()
+			} else {
+				logger.Warn("加载内置华为默认 CRL 失败", zap.Error(eErr))
+			}
+		}
+	}
 	return m
 }
 
@@ -44,47 +97,302 @@ func (m *CRLManager) SetCRLURL(u string) {
 	m.mu.Unlock()
 }
 
+// SetRootCAs 注入自定义 TLS 根证书池（供企业 CA 或 HTTPS 单元测试使用）
+func (m *CRLManager) SetRootCAs(pool *x509.CertPool) {
+	m.mu.Lock()
+	m.rootCAs = pool
+	m.mu.Unlock()
+}
+
+// SetHTTPClient 注入自定义 HTTP 客户端（供测试使用）
+func (m *CRLManager) SetHTTPClient(client *http.Client) {
+	m.mu.Lock()
+	m.httpClient = client
+	m.mu.Unlock()
+}
+
+// SetIssuerCerts 配置用于校验 CRL 签名的可信签发者证书列表
+func (m *CRLManager) SetIssuerCerts(certs []*x509.Certificate) {
+	m.mu.Lock()
+	m.issuerCerts = append([]*x509.Certificate(nil), certs...)
+	m.mu.Unlock()
+}
+
 func (m *CRLManager) loadFromDisk() error {
 	data, err := os.ReadFile(m.cachePath)
 	if err != nil {
 		return err
 	}
-	return m.LoadCRLBytes(data)
-}
-
-// LoadCRLBytes 解析 DER 编码 CRL 并更新吊销集合
-func (m *CRLManager) LoadCRLBytes(der []byte) error {
-	list, err := x509.ParseRevocationList(der)
-	if err != nil {
-		return fmt.Errorf("解析 CRL 失败: %w", err)
-	}
-	set := make(map[string]bool, len(list.RevokedCertificateEntries))
-	for _, entry := range list.RevokedCertificateEntries {
-		if entry.SerialNumber != nil {
-			set[entry.SerialNumber.String()] = true
-		}
+	if err := m.LoadCRLBytes(data); err != nil {
+		return err
 	}
 	m.mu.Lock()
-	m.revoked = set
-	m.updatedAt = time.Now()
+	m.loadedFrom = "disk"
 	m.mu.Unlock()
 	return nil
 }
 
-// Update 下载并缓存最新 CRL
+type parsedCRL struct {
+	RawIssuer  []byte
+	IssuerName string
+	ThisUpdate time.Time
+	NextUpdate time.Time
+	Entries    []revokedEntry
+	checkSig   func(issuer *x509.Certificate) error
+}
+
+func crlIssuerKey(rawIssuer []byte, issuerName string) string {
+	if len(rawIssuer) > 0 {
+		return "raw:" + hex.EncodeToString(rawIssuer)
+	}
+	return "name:" + issuerName
+}
+
+func parseSingleCRL(der []byte) (*parsedCRL, error) {
+	if rl, err := x509.ParseRevocationList(der); err == nil {
+		entries := make([]revokedEntry, 0, len(rl.RevokedCertificateEntries))
+		for _, entry := range rl.RevokedCertificateEntries {
+			if entry.SerialNumber != nil {
+				entries = append(entries, revokedEntry{
+					Serial:         entry.SerialNumber,
+					RevocationTime: entry.RevocationTime.UTC(),
+					ReasonCode:     entry.ReasonCode,
+				})
+			}
+		}
+		return &parsedCRL{
+			RawIssuer:  rl.RawIssuer,
+			IssuerName: rl.Issuer.String(),
+			ThisUpdate: rl.ThisUpdate,
+			NextUpdate: rl.NextUpdate,
+			Entries:    entries,
+			checkSig:   func(issuer *x509.Certificate) error { return rl.CheckSignatureFrom(issuer) },
+		}, nil
+	}
+
+	// 兼容华为官方 X.509 v1 CRL（libsign_crls.crl 省略 v2 version 字段，x509.ParseRevocationList 会报 unsupported crl version）
+	//nolint:staticcheck // 需要兼容华为官方 X.509 v1 CRL
+	certList, err := x509.ParseDERCRL(der)
+	if err != nil {
+		return nil, fmt.Errorf("解析 CRL 失败: %w", err)
+	}
+	rawIssuer, _ := asn1.Marshal(certList.TBSCertList.Issuer)
+	var issuerName pkix.Name
+	issuerName.FillFromRDNSequence(&certList.TBSCertList.Issuer)
+	entries := make([]revokedEntry, 0, len(certList.TBSCertList.RevokedCertificates))
+	for _, entry := range certList.TBSCertList.RevokedCertificates {
+		if entry.SerialNumber != nil {
+			entries = append(entries, revokedEntry{
+				Serial:         entry.SerialNumber,
+				RevocationTime: entry.RevocationTime.UTC(),
+			})
+		}
+	}
+	return &parsedCRL{
+		RawIssuer:  rawIssuer,
+		IssuerName: issuerName.String(),
+		ThisUpdate: certList.TBSCertList.ThisUpdate,
+		NextUpdate: certList.TBSCertList.NextUpdate,
+		Entries:    entries,
+		checkSig:   func(issuer *x509.Certificate) error { return issuer.CheckCRLSignature(certList) },
+	}, nil
+}
+
+// parseCRLAndCertBundle 对齐 ICSLite FileToX509.extractCRLsAndCerts：
+// 华为官方 libsign_crls.crl 为多个 DER/PEM X.509 CRL 与中间 CA 证书串联混装包，需同时提取 CRL 与证书。
+func parseCRLAndCertBundle(raw []byte) ([]*parsedCRL, []*x509.Certificate, error) {
+	if len(raw) == 0 {
+		return nil, nil, fmt.Errorf("CRL 数据为空")
+	}
+	var lists []*parsedCRL
+	var certs []*x509.Certificate
+
+	if bytes.Contains(raw, []byte("-----BEGIN")) {
+		rest := bytes.TrimSpace(raw)
+		for len(rest) > 0 {
+			blk, next := pem.Decode(rest)
+			if blk == nil {
+				break
+			}
+			rest = bytes.TrimSpace(next)
+			if cert, cErr := x509.ParseCertificate(blk.Bytes); cErr == nil {
+				certs = append(certs, cert)
+				continue
+			}
+			if list, err := parseSingleCRL(blk.Bytes); err == nil {
+				lists = append(lists, list)
+			}
+		}
+		if len(lists) == 0 {
+			return nil, nil, fmt.Errorf("未在 PEM 数据中解析出有效 CRL")
+		}
+		return lists, certs, nil
+	}
+
+	// 支持单个 DER CRL 或多个串联的 DER ASN.1 CRL + X.509 证书混装包（绝不可对二进制 DER 执行 TrimSpace）
+	rest := raw
+	for len(rest) > 0 {
+		var elem asn1.RawValue
+		next, err := asn1.Unmarshal(rest, &elem)
+		if err != nil {
+			if len(lists) > 0 {
+				break
+			}
+			return nil, nil, fmt.Errorf("解析 CRL DER 结构失败: %w", err)
+		}
+		if list, pErr := parseSingleCRL(elem.FullBytes); pErr == nil {
+			lists = append(lists, list)
+		} else if cert, cErr := x509.ParseCertificate(elem.FullBytes); cErr == nil {
+			certs = append(certs, cert)
+		} else {
+			return nil, nil, pErr
+		}
+		rest = next
+	}
+	if len(lists) == 0 {
+		return nil, nil, fmt.Errorf("未解析出有效 CRL")
+	}
+	return lists, certs, nil
+}
+
+// LoadCRLBytes 解析 DER/PEM CRL 并强制使用可信签发者证书验签后加载（绝不接受未验签或未知签发者的 CRL）
+func (m *CRLManager) LoadCRLBytes(der []byte) error {
+	m.mu.RLock()
+	issuers := append([]*x509.Certificate(nil), m.issuerCerts...)
+	m.mu.RUnlock()
+	if len(issuers) == 0 {
+		return fmt.Errorf("未配置任何可信 CRL 签发者证书，拒绝加载未验签 CRL")
+	}
+	return m.loadCRLBytesInternal(der, issuers, true)
+}
+
+// LoadCRLBytesWithIssuer 强制使用指定签发者证书校验 CRL 签名后加载
+func (m *CRLManager) LoadCRLBytesWithIssuer(der []byte, issuer *x509.Certificate) error {
+	if issuer == nil {
+		return fmt.Errorf("CRL 签发者证书不能为空")
+	}
+	return m.loadCRLBytesInternal(der, []*x509.Certificate{issuer}, true)
+}
+
+func (m *CRLManager) loadCRLBytesInternal(der []byte, issuers []*x509.Certificate, requireIssuerMatch bool) error {
+	lists, bundledCerts, err := parseCRLAndCertBundle(der)
+	if err != nil {
+		return err
+	}
+
+	// 将通过现有可信根链验证的随包中间证书加入可用签发者集合，以校验中间 CA 签发的 CRL
+	effectiveIssuers := append([]*x509.Certificate(nil), issuers...)
+	if len(bundledCerts) > 0 && len(issuers) > 0 {
+		rootPool := x509.NewCertPool()
+		interPool := x509.NewCertPool()
+		for _, r := range issuers {
+			if r != nil {
+				rootPool.AddCert(r)
+			}
+		}
+		for _, c := range bundledCerts {
+			interPool.AddCert(c)
+		}
+		for _, c := range bundledCerts {
+			if _, vErr := c.Verify(x509.VerifyOptions{
+				Roots:         rootPool,
+				Intermediates: interPool,
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+			}); vErr == nil {
+				effectiveIssuers = append(effectiveIssuers, c)
+			}
+		}
+	}
+
+	byIssuer := make(map[string]map[string]revokedEntry)
+	totalEntries := 0
+	var latestNextUpdate time.Time
+	now := time.Now()
+
+	for _, list := range lists {
+		// 1. 签发者与密码学签名校验
+		matchedIssuer := false
+		for _, issuer := range effectiveIssuers {
+			if issuer == nil {
+				continue
+			}
+			if bytes.Equal(list.RawIssuer, issuer.RawSubject) || list.IssuerName == issuer.Subject.String() {
+				matchedIssuer = true
+				if err := list.checkSig(issuer); err != nil {
+					return fmt.Errorf("CRL 签名校验失败 (issuer=%s): %w", list.IssuerName, err)
+				}
+				break
+			}
+		}
+		if requireIssuerMatch && !matchedIssuer {
+			return fmt.Errorf("CRL 签发者 (%s) 与预期签发者不匹配", list.IssuerName)
+		}
+
+		// 2. 时间窗口检查（已过 NextUpdate 记录告警但仍保留既有吊销记录供离线校验）
+		if !list.ThisUpdate.IsZero() && now.Add(5*time.Minute).Before(list.ThisUpdate) {
+			return fmt.Errorf("CRL 生效时间尚未到达 (thisUpdate=%s)", list.ThisUpdate.Format(time.RFC3339))
+		}
+		if !list.NextUpdate.IsZero() {
+			if list.NextUpdate.After(latestNextUpdate) {
+				latestNextUpdate = list.NextUpdate
+			}
+			if now.After(list.NextUpdate) {
+				logger.Warn("加载的 CRL 已超过 NextUpdate，建议联网刷新最新 CRL",
+					zap.String("issuer", list.IssuerName),
+					zap.Time("nextUpdate", list.NextUpdate),
+				)
+			}
+		}
+
+		ikey := crlIssuerKey(list.RawIssuer, list.IssuerName)
+		bucket, ok := byIssuer[ikey]
+		if !ok {
+			bucket = make(map[string]revokedEntry)
+			byIssuer[ikey] = bucket
+		}
+		for _, entry := range list.Entries {
+			if entry.Serial == nil {
+				continue
+			}
+			sKey := entry.Serial.String()
+			if _, exists := bucket[sKey]; !exists {
+				totalEntries++
+			}
+			bucket[sKey] = entry
+		}
+	}
+
+	m.mu.Lock()
+	m.revokedByIssuer = byIssuer
+	m.revokedCount = totalEntries
+	m.updatedAt = now
+	m.nextUpdate = latestNextUpdate
+	m.mu.Unlock()
+	return nil
+}
+
+// Update 下载并缓存最新 CRL（默认开启 TLS 服务端证书校验）
 func (m *CRLManager) Update(ctx context.Context) (int, error) {
 	m.mu.RLock()
 	crlURL := m.crlURL
+	customClient := m.httpClient
+	rootCAs := m.rootCAs
 	m.mu.RUnlock()
 
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			Proxy:           proxy.GlobalProxyFunc,
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+	client := customClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				Proxy: proxy.GlobalProxyFunc,
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					RootCAs:    rootCAs,
+				},
+			},
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", crlURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, crlURL, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -106,20 +414,76 @@ func (m *CRLManager) Update(ctx context.Context) (int, error) {
 	if err := os.MkdirAll(filepath.Dir(m.cachePath), 0755); err == nil {
 		_ = os.WriteFile(m.cachePath, data, 0644)
 	}
+	m.mu.Lock()
+	m.loadedFrom = "network"
+	m.mu.Unlock()
 	return m.Count(), nil
 }
 
+// IsRevokedAt 按证书签发者 + 序列号 + 验证时间点核验是否已吊销（对齐 ICSLite CrlWrapper.isRevoked）：
+// 若证书在吊销时间点之前完成可信 TSA 签名，则不判为吊销；且不同签发者的同序列号互不污染。
+func (m *CRLManager) IsRevokedAt(cert *x509.Certificate, at time.Time) bool {
+	if cert == nil || cert.SerialNumber == nil {
+		return false
+	}
+	ikey := crlIssuerKey(cert.RawIssuer, cert.Issuer.String())
+	sKey := cert.SerialNumber.String()
+	m.mu.RLock()
+	bucket := m.revokedByIssuer[ikey]
+	entry, found := bucket[sKey]
+	if !found && len(cert.RawIssuer) > 0 {
+		// 兼容仅有 IssuerName 键的场景
+		if nameBucket := m.revokedByIssuer["name:"+cert.Issuer.String()]; nameBucket != nil {
+			entry, found = nameBucket[sKey]
+		}
+	}
+	m.mu.RUnlock()
+	if !found {
+		return false
+	}
+	if entry.RevocationTime.IsZero() || at.IsZero() {
+		return true
+	}
+	return !at.UTC().Before(entry.RevocationTime.UTC())
+}
+
+// IsRevoked 兼容旧接口：检查任意签发者下是否存在该序列号的吊销记录
 func (m *CRLManager) IsRevoked(serial *big.Int) bool {
 	if serial == nil {
 		return false
 	}
+	sKey := serial.String()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.revoked[serial.String()]
+	for _, bucket := range m.revokedByIssuer {
+		if _, ok := bucket[sKey]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *CRLManager) Count() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return len(m.revoked)
+	return m.revokedCount
+}
+
+func (m *CRLManager) NextUpdate() time.Time {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.nextUpdate
+}
+
+func (m *CRLManager) IsExpired() bool {
+	m.mu.RLock()
+	nu := m.nextUpdate
+	m.mu.RUnlock()
+	return !nu.IsZero() && time.Now().After(nu)
+}
+
+func (m *CRLManager) LoadedFrom() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.loadedFrom
 }

@@ -25,6 +25,7 @@ import (
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/proxy"
 	"hwdocsdown/internal/store"
+	"hwdocsdown/internal/verify"
 )
 
 const (
@@ -74,6 +75,7 @@ type DownloadTaskRunner struct {
 	docCrawler        *crawler.DocCrawler
 	authProvider      crawler.AuthProvider
 	tlsConfigProvider func(host string) *tls.Config
+	verifier          *verify.Verifier
 	rateLimiter       *RateLimiter
 	cpuMonitor        *CPUMonitor
 	onExtractComplete func(dir string)
@@ -159,6 +161,11 @@ func (r *DownloadTaskRunner) CancelSilent() {
 // SetTLSConfigProvider 设置按域名动态获取 TLS 配置（用于 HOUP mTLS 下载）
 func (r *DownloadTaskRunner) SetTLSConfigProvider(fn func(host string) *tls.Config) {
 	r.tlsConfigProvider = fn
+}
+
+// SetVerifier 注入签名验签器（供 sw/houp 下载完成后自动拉取 .p7s/.asc 校验）
+func (r *DownloadTaskRunner) SetVerifier(v *verify.Verifier) {
+	r.verifier = v
 }
 
 func (r *DownloadTaskRunner) tlsConfigForURL(rawURL string) *tls.Config {
@@ -669,8 +676,9 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		}
 		file.Close()
 
+		// 对齐 ICSLite FilePointTaskHandler：大文件固定按 100MiB (DefaultChunkSize) 切分，小文件保持线程数均分
 		chunkSize := totalBytes / int64(numThreads)
-		if totalBytes >= DefaultChunkSize*2 {
+		if totalBytes > DefaultChunkSize {
 			chunkSize = DefaultChunkSize
 		}
 		if chunkSize <= 0 {
@@ -739,7 +747,15 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	var diagMu sync.Mutex
 	var diagErrCode, diagRedirectURL, diagSHA256, diagFileName string
 	var needCleanupTemp atomic.Bool
-	workerSem := make(chan struct{}, numThreads)
+	// 对齐 ICSLite DownloadSingleTaskDto：单文件分片并发槽位上限为 3
+	maxChunkWorkers := numThreads
+	if maxChunkWorkers > 3 {
+		maxChunkWorkers = 3
+	}
+	if maxChunkWorkers <= 0 {
+		maxChunkWorkers = 1
+	}
+	workerSem := make(chan struct{}, maxChunkWorkers)
 	maxRetries := r.effectiveMaxRetries()
 	retryBackoff := r.effectiveRetryBackoff()
 
@@ -1259,6 +1275,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	r.task.SpeedKBps = 0
 	r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName)
 	r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath)
+	r.maybeAutoVerify(downloadURL, finalPath)
 	r.maybeAutoExtract(finalPath)
 
 	r.notifyProgress(0)
@@ -1640,6 +1657,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 	r.task.SpeedKBps = 0
 	r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName)
 	r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath)
+	r.maybeAutoVerify(downloadURL, finalPath)
 	r.maybeAutoExtract(finalPath)
 
 	r.notifyProgress(0)
@@ -1651,12 +1669,170 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 	return nil
 }
 
+func (r *DownloadTaskRunner) downloadSidecarWithRetry(sigURL, sigPath string) error {
+	maxRetries := r.effectiveMaxRetries()
+	if maxRetries < 3 {
+		maxRetries = 3
+	}
+	backoff := 500 * time.Millisecond
+	if r.retryBackoff > 0 && r.retryBackoff < backoff {
+		backoff = r.retryBackoff
+	}
+	client, _ := newDownloadHttpClientWithTraceTLSReapply(30*time.Second, 4, r.tlsConfigForURL(sigURL), r.applyHeaders)
+	var lastErr error
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if attempt > 0 {
+			if err := sleepWithContext(r.ctx, backoff); err != nil {
+				return err
+			}
+		}
+		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, sigURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		r.applyHeaders(req)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		resp.Body.Close()
+		if readErr != nil || len(data) == 0 {
+			lastErr = fmt.Errorf("签名文件为空或读取失败: %v", readErr)
+			continue
+		}
+		if wErr := os.WriteFile(sigPath, data, 0644); wErr != nil {
+			_ = os.Remove(sigPath)
+			lastErr = wErr
+			continue
+		}
+		return nil
+	}
+	_ = os.Remove(sigPath)
+	return fmt.Errorf("下载签名文件失败: %v", lastErr)
+}
+
+// maybeAutoVerify 对齐 ICSLite VerifyFileDownloadThread：sw/houp 软件下载完成后自动拉取 .p7s/.asc 边车并执行验签
+func (r *DownloadTaskRunner) maybeAutoVerify(downloadURL, finalPath string) {
+	if r.verifier == nil {
+		return
+	}
+	// 签名文件自身（URL 路径或落盘文件名以 .asc/.p7s 结尾）跳过二次验签，对齐 ProcessorChain.java:43-47
+	if hasSignatureExtension(finalPath) {
+		return
+	}
+	if parsed, pErr := url.Parse(strings.TrimSpace(downloadURL)); pErr == nil && hasSignatureExtension(parsed.Path) {
+		return
+	}
+	src := strings.ToLower(strings.TrimSpace(r.task.SourceType))
+	if src == "" {
+		src = ClassifyDownloadSource(downloadURL, "")
+	}
+	if src != "sw" && src != "houp" {
+		return
+	}
+	pgpURL, cmsURL := DeriveSignatureURLs(downloadURL)
+	if pgpURL == "" && cmsURL == "" {
+		return
+	}
+
+	r.task.VerifyStatus = "verifying"
+	r.notifyProgress(0)
+
+	// 对齐 DownloadFileServiceHandler.java:174-183：重新拉取前先清理旧签名文件，清理失败报 20003
+	for _, staleSig := range []string{finalPath + ".p7s", finalPath + ".asc"} {
+		if _, sErr := os.Stat(staleSig); sErr == nil {
+			if rmErr := os.Remove(staleSig); rmErr != nil && !os.IsNotExist(rmErr) {
+				r.task.VerifyStatus = "failed"
+				r.task.ErrorCode = verify.ErrCodeSigDelete
+				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
+				logger.Warn("清理旧签名文件失败", zap.String("taskId", r.task.ID), zap.String("sigPath", staleSig), zap.Error(rmErr))
+				return
+			}
+		}
+	}
+
+	// 优先拉取 CMS (.p7s)，若不可用回退拉取 OpenPGP (.asc)；全部失败报 20004
+	var sigPath string
+	if cmsURL != "" {
+		cand := finalPath + ".p7s"
+		if err := r.downloadSidecarWithRetry(cmsURL, cand); err == nil {
+			sigPath = cand
+		}
+	}
+	if sigPath == "" && pgpURL != "" {
+		cand := finalPath + ".asc"
+		if err := r.downloadSidecarWithRetry(pgpURL, cand); err == nil {
+			sigPath = cand
+		}
+	}
+
+	if sigPath == "" {
+		r.task.VerifyStatus = "failed"
+		r.task.ErrorCode = verify.ErrCodeSigDownload
+		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
+		logger.Warn("下载完成后自动获取签名文件失败", zap.String("taskId", r.task.ID), zap.String("errorCode", r.task.ErrorCode))
+		return
+	}
+
+	res := r.verifier.VerifyFile(finalPath, sigPath)
+	if res.Valid {
+		r.task.VerifyStatus = "verified"
+		r.task.ErrorCode = ""
+		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, "", r.task.RedirectURL, r.task.SHA256, "verified")
+		logger.Info("下载后自动数字签名校验通过", zap.String("taskId", r.task.ID), zap.String("format", res.Format), zap.String("signer", res.Signer))
+		return
+	}
+	r.task.VerifyStatus = "failed"
+	r.task.ErrorCode = res.ErrorCode
+	if r.task.ErrorCode == "" {
+		r.task.ErrorCode = verify.ErrCodeSigInvalid
+	}
+	_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
+	logger.Warn("下载后自动数字签名校验未通过",
+		zap.String("taskId", r.task.ID),
+		zap.String("errorCode", r.task.ErrorCode),
+		zap.String("message", res.Message),
+	)
+}
+
 func (r *DownloadTaskRunner) maybeAutoExtract(finalPath string) {
 	cfg := config.GetConfig()
+	ext := strings.ToLower(filepath.Ext(finalPath))
+
+	// 对齐 ICSLite DownloadFileServiceHandler.java:344-396：当任务显式携带 PlacePath 时仅执行定向提取，失败时绝不回退全量解压
+	if placePath := strings.TrimSpace(r.task.PlacePath); placePath != "" && ext == ".zip" {
+		extracted, err := ExtractZipExpectFile(finalPath, filepath.Dir(finalPath), placePath)
+		if err != nil {
+			logger.Warn("按 PlacePath 定向解压目标文件失败（按 ICSLite 语义中止，不回退全量解压）",
+				zap.String("path", finalPath),
+				zap.String("placePath", placePath),
+				zap.Error(err),
+			)
+			return
+		}
+		r.task.UnzipPath = extracted
+		_ = r.repo.UpdateDownloadTaskUnzipPath(r.task.ID, extracted)
+		if !cfg.RemainOriginZip {
+			_ = os.Remove(finalPath)
+		}
+		logger.Info("按 PlacePath 定向解压完成", zap.String("extracted", extracted))
+		if r.onExtractComplete != nil {
+			r.onExtractComplete(filepath.Dir(finalPath))
+		}
+		return
+	}
+
 	if !cfg.AutoExtractZip {
 		return
 	}
-	ext := strings.ToLower(filepath.Ext(finalPath))
 	if ext != ".zip" && ext != ".hdx" && ext != ".hwics" {
 		return
 	}

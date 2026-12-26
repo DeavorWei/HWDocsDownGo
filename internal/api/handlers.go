@@ -577,6 +577,9 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 	config.UpdateConfig(h.repo, req.MaxConcurrent, req.RequestDelayMs, req.CustomCookie, req.AutoSyncCategories, req.LogLevel, req.FileThreads, req.CrawlerThreads)
 
 	cur := config.GetConfig()
+	if h.downManager != nil && cur.MaxConcurrent > 0 {
+		h.downManager.SetMaxConcurrent(cur.MaxConcurrent)
+	}
 	rateLimit := cur.RateLimitKBps
 	if req.RateLimitKBps != nil {
 		rateLimit = *req.RateLimitKBps

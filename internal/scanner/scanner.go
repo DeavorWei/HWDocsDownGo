@@ -153,15 +153,14 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 			}
 		}
 
-		// 防御性校验：检查文件是否为登录重定向生成的伪 HTML 页面或 0 字节损坏文件
+		// 防御性校验：检查文件是否为登录重定向生成的伪 HTML 页面或 0 字节损坏文件（仅告警跳过入库，绝不擅自删除用户磁盘文件）
 		var pkgMeta *LocalPackageMeta
 		if extLower == ".hdx" || extLower == ".hwics" {
 			if isBad, reason := IsCorruptedOrAuthHtmlFile(path); isBad {
-				logger.Warn("扫描检测到登录重定向伪网页文件或损坏文件，已自动删除",
+				logger.Warn("扫描检测到疑似伪 HTML 登录页或 0 字节损坏文档包，已跳过入库（保留原文件未删除）",
 					zap.String("path", path),
 					zap.String("reason", reason),
 				)
-				_ = os.Remove(path)
 				return nil
 			}
 			if meta, mErr := ParseLocalPackageMeta(path); mErr == nil {
@@ -209,14 +208,13 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 
 		if targetDoc != nil {
 			if pkgMeta == nil {
-				// 非 hdx/hwics 文件再执行伪 HTML 校验
+				// 非 hdx/hwics 文件再执行伪 HTML 校验（仅告警跳过，绝不删除用户文件）
 				if isBad, reason := IsCorruptedOrAuthHtmlFile(path); isBad {
-					logger.Warn("扫描检测到登录重定向伪网页文件或损坏文件，已自动删除",
+					logger.Warn("扫描检测到疑似伪 HTML 登录页或 0 字节损坏文件，已跳过打标（保留原文件未删除）",
 						zap.String("path", path),
 						zap.String("reason", reason),
 						zap.String("docName", targetDoc.Name),
 					)
-					_ = os.Remove(path)
 					return nil
 				}
 			}

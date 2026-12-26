@@ -17,20 +17,34 @@ import (
 	"hwdocsdown/internal/crawler"
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
+	"hwdocsdown/internal/verify"
 )
+
+const defaultMaxConcurrentDownloads = 5
+
+type queuedTask struct {
+	id  string
+	gen uint64
+}
 
 type DownloadManager struct {
 	repo              *store.Repository
 	docCrawler        *crawler.DocCrawler
 	authProvider      crawler.AuthProvider
 	tlsConfigProvider func(host string) *tls.Config
+	verifier          *verify.Verifier
 	rateLimiter       *RateLimiter
 	cpuMonitor        *CPUMonitor
 	onExtractComplete func(dir string)
 	runners           map[string]*DownloadTaskRunner
-	queuedSet         map[string]bool
-	taskQueue         chan string // taskId 队列
+	queuedGen         map[string]uint64
+	nextGen           uint64
+	taskQueue         chan queuedTask // 带代次令牌的 taskId 队列，防止暂停/软删后旧队列项重复触发
 	mu                sync.Mutex
+	slotMu            sync.Mutex
+	slotCond          *sync.Cond
+	maxWorkers        int
+	activeWorkers     int
 	listeners         []func(event ProgressEvent)
 	listenerMu        sync.RWMutex
 	stopChan          chan struct{}
@@ -41,18 +55,52 @@ func NewDownloadManager(repo *store.Repository, docCrawler *crawler.DocCrawler) 
 	cfg := config.GetConfig()
 	cpuMon := NewCPUMonitor(cfg.EnableCPUThrottle)
 	cpuMon.Start()
+	maxWorkers := defaultMaxConcurrentDownloads
+	if cfg.MaxConcurrent > 0 {
+		maxWorkers = cfg.MaxConcurrent
+	}
 	dm := &DownloadManager{
 		repo:        repo,
 		docCrawler:  docCrawler,
 		rateLimiter: NewRateLimiter(cfg.RateLimitKBps),
 		cpuMonitor:  cpuMon,
 		runners:     make(map[string]*DownloadTaskRunner),
-		queuedSet:   make(map[string]bool),
-		taskQueue:   make(chan string, 2000),
+		queuedGen:   make(map[string]uint64),
+		taskQueue:   make(chan queuedTask, 2000),
+		maxWorkers:  maxWorkers,
 		stopChan:    make(chan struct{}),
 	}
+	dm.slotCond = sync.NewCond(&dm.slotMu)
 	logger.SafeGo("download-worker-loop", dm.workerLoop)
 	return dm
+}
+
+// SetVerifier 注入数字签名验签器（供下载完成后对 sw/houp 文件自动拉取 .p7s/.asc 并校验）
+func (dm *DownloadManager) SetVerifier(v *verify.Verifier) {
+	dm.mu.Lock()
+	dm.verifier = v
+	dm.mu.Unlock()
+}
+
+// SetMaxConcurrent 动态热更新最大并发下载任务数（无需重启生效）
+func (dm *DownloadManager) SetMaxConcurrent(n int) {
+	if n <= 0 {
+		return
+	}
+	if n > 32 {
+		n = 32
+	}
+	dm.slotMu.Lock()
+	dm.maxWorkers = n
+	dm.slotCond.Broadcast()
+	dm.slotMu.Unlock()
+	logger.Info("下载管理器最大并发数已热更新", zap.Int("maxWorkers", n))
+}
+
+func (dm *DownloadManager) MaxConcurrent() int {
+	dm.slotMu.Lock()
+	defer dm.slotMu.Unlock()
+	return dm.maxWorkers
 }
 
 // SetAuthProvider 绑定动态 OAuth2 SSO 认证提供者
@@ -105,12 +153,37 @@ func (dm *DownloadManager) broadcast(event ProgressEvent) {
 	}
 }
 
+func (dm *DownloadManager) isStopped() bool {
+	select {
+	case <-dm.stopChan:
+		return true
+	default:
+		return false
+	}
+}
+
+func (dm *DownloadManager) enqueueToken(item queuedTask) {
+	select {
+	case <-dm.stopChan:
+		return
+	case dm.taskQueue <- item:
+	default:
+		logger.Warn("下载队列已满，将在后台异步等待排队", zap.String("taskId", item.id))
+		logger.SafeGo("async-enqueue-"+item.id, func() {
+			select {
+			case <-dm.stopChan:
+			case dm.taskQueue <- item:
+			}
+		})
+	}
+}
+
 // AddTask 添加文档下载任务 (排队去重与无锁通道投递)
 func (dm *DownloadManager) AddTask(doc *store.Document) (*store.DownloadTask, error) {
 	dm.mu.Lock()
 	taskID := fmt.Sprintf("TASK-%s", doc.NID)
 
-	if dm.queuedSet[taskID] {
+	if _, queued := dm.queuedGen[taskID]; queued {
 		dm.mu.Unlock()
 		return dm.repo.GetDownloadTaskByID(taskID)
 	}
@@ -146,18 +219,13 @@ func (dm *DownloadManager) AddTask(doc *store.Document) (*store.DownloadTask, er
 		return nil, err
 	}
 
-	dm.queuedSet[taskID] = true
+	dm.nextGen++
+	gen := dm.nextGen
+	dm.queuedGen[taskID] = gen
 	dm.mu.Unlock()
 
 	// 【关键修复】：通道发送移到互斥锁外，防止任务队列阻塞时锁住整个 DownloadManager
-	select {
-	case dm.taskQueue <- taskID:
-	default:
-		logger.Warn("下载队列已满，将在后台异步等待排队", zap.String("taskId", taskID))
-		logger.SafeGo("async-enqueue-"+taskID, func() {
-			dm.taskQueue <- taskID
-		})
-	}
+	dm.enqueueToken(queuedTask{id: taskID, gen: gen})
 
 	logger.Info("添加下载任务到队列",
 		zap.String("taskId", taskID),
@@ -181,15 +249,20 @@ func (dm *DownloadManager) BatchAddTasks(docs []store.Document) ([]*store.Downlo
 	return tasks, nil
 }
 
-// PauseTask 暂停任务
+// PauseTask 暂停任务并作废队列中尚未执行的旧代次令牌
 func (dm *DownloadManager) PauseTask(taskID string) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
-	delete(dm.queuedSet, taskID)
+	delete(dm.queuedGen, taskID)
 	if runner, exists := dm.runners[taskID]; exists {
 		runner.Cancel()
 		delete(dm.runners, taskID)
 		logger.Info("下载任务已暂停", zap.String("taskId", taskID))
+	} else {
+		// 若任务尚未被 worker 取走，更新数据库状态为 Paused，防止陈旧队列项执行
+		if task, err := dm.repo.GetDownloadTaskByID(taskID); err == nil && task != nil && task.Status == int(StatusQueued) {
+			_ = dm.repo.UpdateDownloadTaskProgress(taskID, task.DownloadedBytes, task.TotalBytes, task.Progress, 0, int(StatusPaused), "")
+		}
 	}
 }
 
@@ -200,24 +273,30 @@ func (dm *DownloadManager) ResumeTask(taskID string) error {
 		logger.Error("恢复下载任务失败: 未找到任务", zap.String("taskId", taskID), zap.Error(err))
 		return err
 	}
+	if task.DeletedAtSoft != nil {
+		return fmt.Errorf("任务已移入回收站，请先还原后再继续: %s", taskID)
+	}
 
 	dm.mu.Lock()
-	if dm.queuedSet[taskID] {
+	if _, queued := dm.queuedGen[taskID]; queued {
+		dm.mu.Unlock()
+		return nil
+	}
+	if _, running := dm.runners[taskID]; running {
 		dm.mu.Unlock()
 		return nil
 	}
 	task.Status = int(StatusQueued)
-	dm.repo.CreateDownloadTask(task)
-	dm.queuedSet[taskID] = true
+	if err := dm.repo.CreateDownloadTask(task); err != nil {
+		dm.mu.Unlock()
+		return err
+	}
+	dm.nextGen++
+	gen := dm.nextGen
+	dm.queuedGen[taskID] = gen
 	dm.mu.Unlock()
 
-	select {
-	case dm.taskQueue <- taskID:
-	default:
-		logger.SafeGo("async-enqueue-"+taskID, func() {
-			dm.taskQueue <- taskID
-		})
-	}
+	dm.enqueueToken(queuedTask{id: taskID, gen: gen})
 	logger.Info("下载任务已恢复排队", zap.String("taskId", taskID))
 	return nil
 }
@@ -242,9 +321,13 @@ func (dm *DownloadManager) AddDirectURLTask(fileName, downloadURL, downloadDir, 
 	}
 
 	dm.mu.Lock()
-	if dm.queuedSet[taskID] {
+	if _, queued := dm.queuedGen[taskID]; queued {
 		dm.mu.Unlock()
 		return dm.repo.GetDownloadTaskByID(taskID)
+	}
+	if runner, running := dm.runners[taskID]; running {
+		dm.mu.Unlock()
+		return runner.task, nil
 	}
 	task := &store.DownloadTask{
 		ID:            taskID,
@@ -267,16 +350,12 @@ func (dm *DownloadManager) AddDirectURLTask(fileName, downloadURL, downloadDir, 
 		dm.mu.Unlock()
 		return nil, err
 	}
-	dm.queuedSet[taskID] = true
+	dm.nextGen++
+	gen := dm.nextGen
+	dm.queuedGen[taskID] = gen
 	dm.mu.Unlock()
 
-	select {
-	case dm.taskQueue <- taskID:
-	default:
-		logger.SafeGo("async-enqueue-"+taskID, func() {
-			dm.taskQueue <- taskID
-		})
-	}
+	dm.enqueueToken(queuedTask{id: taskID, gen: gen})
 	logger.Info("已入队直链下载任务", zap.String("taskId", taskID), zap.String("fileName", fileName), zap.String("sourceType", sourceType))
 	return task, nil
 }
@@ -300,12 +379,22 @@ func (dm *DownloadManager) SoftDeleteTask(taskID string) error {
 	return dm.repo.SoftDeleteDownloadTask(taskID)
 }
 
-// RestoreTask 从回收站恢复任务
+// RestoreTask 从回收站恢复任务，若原任务未完成则自动重新入队
 func (dm *DownloadManager) RestoreTask(taskID string) error {
-	return dm.repo.RestoreDownloadTask(taskID)
+	if err := dm.repo.RestoreDownloadTask(taskID); err != nil {
+		return err
+	}
+	task, err := dm.repo.GetDownloadTaskByID(taskID)
+	if err != nil || task == nil {
+		return nil
+	}
+	if task.Status != int(StatusCompleted) {
+		return dm.ResumeTask(taskID)
+	}
+	return nil
 }
 
-// PermanentDeleteTask 永久删除任务（可选删除本地文件）
+// PermanentDeleteTask 永久删除任务（可选删除本地文件及关联的 .tmp/.info/.asc/.p7s 签名边车文件）
 func (dm *DownloadManager) PermanentDeleteTask(taskID string, deleteLocalFile bool) error {
 	dm.PauseTask(taskID)
 	if deleteLocalFile {
@@ -316,6 +405,8 @@ func (dm *DownloadManager) PermanentDeleteTask(taskID string, deleteLocalFile bo
 			if rel, rErr := filepath.Rel(cleanBase, cleanTarget); rErr == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
 				_ = os.Remove(cleanTarget)
 				_ = os.Remove(cleanTarget + ".tmp")
+				_ = os.Remove(cleanTarget + ".asc")
+				_ = os.Remove(cleanTarget + ".p7s")
 				RemoveChunkState(cleanTarget + ".tmp")
 			}
 		}
@@ -343,7 +434,7 @@ func (dm *DownloadManager) ClearTaskRecords(scope string) (int64, error) {
 	}
 	cancelledRunners := 0
 	for _, tid := range deletedIDs {
-		delete(dm.queuedSet, tid)
+		delete(dm.queuedGen, tid)
 		if runner, exists := dm.runners[tid]; exists {
 			runner.CancelSilent()
 			delete(dm.runners, tid)
@@ -361,38 +452,86 @@ func (dm *DownloadManager) ClearTaskRecords(scope string) (int64, error) {
 	return affected, nil
 }
 
-func (dm *DownloadManager) workerLoop() {
-	cfg := config.GetConfig()
-	maxWorkers := 3
-	if cfg.MaxConcurrent > 0 {
-		maxWorkers = cfg.MaxConcurrent
+func (dm *DownloadManager) acquireWorkerSlot() bool {
+	dm.slotMu.Lock()
+	defer dm.slotMu.Unlock()
+	if dm.isStopped() {
+		return false
 	}
-	sem := make(chan struct{}, maxWorkers)
-	logger.Info("下载管理器工作池启动", zap.Int("maxWorkers", maxWorkers))
+	for dm.activeWorkers >= dm.maxWorkers {
+		dm.slotCond.Wait()
+		if dm.isStopped() {
+			return false
+		}
+	}
+	if dm.isStopped() {
+		return false
+	}
+	dm.activeWorkers++
+	return true
+}
+
+func (dm *DownloadManager) releaseWorkerSlot() {
+	dm.slotMu.Lock()
+	if dm.activeWorkers > 0 {
+		dm.activeWorkers--
+	}
+	dm.slotCond.Broadcast()
+	dm.slotMu.Unlock()
+}
+
+func (dm *DownloadManager) workerLoop() {
+	logger.Info("下载管理器工作池启动", zap.Int("maxWorkers", dm.MaxConcurrent()))
 
 	for {
+		// 优先响应停机信号，杜绝 StopAll 后继续出队启动新 runner
+		if dm.isStopped() {
+			logger.Info("下载管理器工作池停止")
+			return
+		}
 		select {
 		case <-dm.stopChan:
 			logger.Info("下载管理器工作池停止")
 			return
-		case taskID := <-dm.taskQueue:
-			sem <- struct{}{}
-			logger.SafeGo("task-worker-"+taskID, func() {
-				defer func() { <-sem }()
-				dm.executeTask(taskID)
+		case item := <-dm.taskQueue:
+			if dm.isStopped() {
+				logger.Info("下载管理器工作池停止")
+				return
+			}
+			if !dm.acquireWorkerSlot() {
+				return
+			}
+			logger.SafeGo("task-worker-"+item.id, func() {
+				defer dm.releaseWorkerSlot()
+				dm.executeTask(item)
 			})
 		}
 	}
 }
 
-func (dm *DownloadManager) executeTask(taskID string) {
-	logger.Debug("开始调度执行下载任务", zap.String("taskId", taskID))
-	task, err := dm.repo.GetDownloadTaskByID(taskID)
-	if err != nil || task == nil {
-		logger.Warn("任务未找到，跳过执行", zap.String("taskId", taskID))
-		dm.mu.Lock()
-		delete(dm.queuedSet, taskID)
+func (dm *DownloadManager) executeTask(item queuedTask) {
+	taskID := item.id
+	logger.Debug("开始调度执行下载任务", zap.String("taskId", taskID), zap.Uint64("gen", item.gen))
+
+	dm.mu.Lock()
+	if dm.isStopped() {
 		dm.mu.Unlock()
+		return
+	}
+	expectedGen, stillQueued := dm.queuedGen[taskID]
+	if !stillQueued || expectedGen != item.gen {
+		dm.mu.Unlock()
+		return
+	}
+	if _, active := dm.runners[taskID]; active {
+		dm.mu.Unlock()
+		return
+	}
+	task, err := dm.repo.GetDownloadTaskByID(taskID)
+	if err != nil || task == nil || task.DeletedAtSoft != nil || task.Status != int(StatusQueued) {
+		delete(dm.queuedGen, taskID)
+		dm.mu.Unlock()
+		logger.Debug("任务状态已变更或已移入回收站，跳过陈旧队列项", zap.String("taskId", taskID))
 		return
 	}
 
@@ -402,10 +541,10 @@ func (dm *DownloadManager) executeTask(taskID string) {
 	runner := NewTaskRunner(task, dm.repo, dm.docCrawler, downloadDir, func(event ProgressEvent) {
 		dm.broadcast(event)
 	})
-	dm.mu.Lock()
 	runner.SetRuntimeExtras(dm.authProvider, dm.rateLimiter, dm.cpuMonitor, dm.onExtractComplete)
 	runner.SetTLSConfigProvider(dm.tlsConfigProvider)
-	delete(dm.queuedSet, taskID)
+	runner.SetVerifier(dm.verifier)
+	delete(dm.queuedGen, taskID)
 	dm.runners[taskID] = runner
 	dm.mu.Unlock()
 
@@ -414,7 +553,9 @@ func (dm *DownloadManager) executeTask(taskID string) {
 	logger.Debug("下载任务执行结束", zap.String("taskId", taskID), zap.Duration("elapsed", time.Since(startTime)))
 
 	dm.mu.Lock()
-	delete(dm.runners, taskID)
+	if cur, ok := dm.runners[taskID]; ok && cur == runner {
+		delete(dm.runners, taskID)
+	}
 	dm.mu.Unlock()
 }
 
@@ -423,6 +564,11 @@ func (dm *DownloadManager) StopAll() {
 	dm.stopOnce.Do(func() {
 		close(dm.stopChan)
 	})
+	if dm.slotCond != nil {
+		dm.slotMu.Lock()
+		dm.slotCond.Broadcast()
+		dm.slotMu.Unlock()
+	}
 	if dm.cpuMonitor != nil {
 		dm.cpuMonitor.Stop()
 	}
@@ -433,5 +579,5 @@ func (dm *DownloadManager) StopAll() {
 		logger.Info("退出系统: 已终止下载任务", zap.String("taskId", tid))
 	}
 	dm.runners = make(map[string]*DownloadTaskRunner)
-	dm.queuedSet = make(map[string]bool)
+	dm.queuedGen = make(map[string]uint64)
 }

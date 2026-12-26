@@ -113,7 +113,7 @@ func InitConfig(repo *store.Repository) Config {
 	cfg := &Config{
 		Port:               8088,
 		DownloadDir:        defaultDownloadDir, // 锁死为固定默认目录，禁止任意修改
-		MaxConcurrent:      getIntSetting(repo, "max_concurrent", 3),
+		MaxConcurrent:      getIntSetting(repo, "max_concurrent", 5),
 		FileThreads:        getIntSetting(repo, "file_threads", 1),
 		CrawlerThreads:     getIntSetting(repo, "crawler_threads", 8),
 		RequestDelayMs:     getNonNegIntSetting(repo, "request_delay_ms", 500),

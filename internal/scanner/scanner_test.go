@@ -135,3 +135,98 @@ func TestLocalScanner_ProfileBaseNameVersionMatch(t *testing.T) {
 		t.Fatalf("expected local library MatchedNID=EDOC1100511678, got %+v", libs)
 	}
 }
+
+func TestLocalScanner_DoesNotDeleteUserFilesAndPersistsHWICSMeta(t *testing.T) {
+	tempDir := t.TempDir()
+	db, err := store.InitDB(filepath.Join(tempDir, "scanner_safe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.Close()
+		}
+	}()
+	repo := store.NewRepository(db)
+
+	_ = repo.UpsertDocuments([]store.Document{{
+		NID: "DOC_HTML_LIKE", Name: "Small PDF", FileName: "Small PDF.pdf",
+	}})
+
+	// 1. 构造疑似 HTML 内容的小型 .hdx 与 .pdf 文件：扫描器必须跳过但绝不能删除磁盘文件
+	susHDX := filepath.Join(tempDir, "suspect.hdx")
+	susPDF := filepath.Join(tempDir, "[DOC_HTML_LIKE]Small PDF.pdf")
+	_ = os.WriteFile(susHDX, []byte("<!DOCTYPE html><html><body>login page</body></html>"), 0644)
+	_ = os.WriteFile(susPDF, []byte("<html><head></head><body>login</body></html>"), 0644)
+
+	// 2. 构造含 upgradetype / productversionid 的 HWICS 包
+	hwicsPath := filepath.Join(tempDir, "sample.hwics")
+	f, err := os.Create(hwicsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, _ := zw.Create("resources/infocenter_service/profile.xml")
+	_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<profile>
+  <productid>P1</productid>
+  <productname>CE16800</productname>
+  <productversionid>PV99</productversionid>
+  <productversion>V200R023C00</productversion>
+  <resourcelibname>CE16800 Docs</resourcelibname>
+  <resourcelibversion>03</resourcelibversion>
+  <libid>LIB_HWICS_1</libid>
+  <upgradetype>2</upgradetype>
+  <language>zh</language>
+</profile>`))
+	_ = zw.Close()
+	_ = f.Close()
+
+	sc := NewLocalScanner(repo)
+	if _, err := sc.ScanDirectory(tempDir); err != nil {
+		t.Fatalf("ScanDirectory failed: %v", err)
+	}
+
+	// 用户文件必须完整保留
+	if _, err := os.Stat(susHDX); err != nil {
+		t.Fatalf("scanner MUST NOT delete user .hdx file: %v", err)
+	}
+	if _, err := os.Stat(susPDF); err != nil {
+		t.Fatalf("scanner MUST NOT delete user .pdf file: %v", err)
+	}
+
+	libs, _ := repo.GetAllLocalLibraries()
+	if len(libs) != 1 || libs[0].UpgradeType != "2" || libs[0].ProductVersionID != "PV99" {
+		t.Fatalf("expected HWICS UpgradeType=2 and ProductVersionID=PV99 persisted, got %+v", libs)
+	}
+
+	// 二次复扫同一路径更新元数据：验证 SyncLocalLibraries upsert 更新 product_version_id 与 upgrade_type
+	f2, err := os.Create(hwicsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw2 := zip.NewWriter(f2)
+	w2, _ := zw2.Create("resources/infocenter_service/profile.xml")
+	_, _ = w2.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<profile>
+  <productid>P1</productid>
+  <productname>CE16800</productname>
+  <productversionid>PV100</productversionid>
+  <productversion>V200R023C00</productversion>
+  <resourcelibname>CE16800 Docs</resourcelibname>
+  <resourcelibversion>03</resourcelibversion>
+  <libid>LIB_HWICS_1</libid>
+  <upgradetype>1</upgradetype>
+  <language>zh</language>
+</profile>`))
+	_ = zw2.Close()
+	_ = f2.Close()
+
+	if _, err := sc.ScanDirectory(tempDir); err != nil {
+		t.Fatalf("re-scan failed: %v", err)
+	}
+	libs2, _ := repo.GetAllLocalLibraries()
+	if len(libs2) != 1 || libs2[0].UpgradeType != "1" || libs2[0].ProductVersionID != "PV100" {
+		t.Fatalf("expected re-scan upsert to update UpgradeType=1 and ProductVersionID=PV100, got %+v", libs2)
+	}
+}

@@ -1,6 +1,8 @@
 package api
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -79,11 +81,38 @@ func (h *ServerHandler) TestProxyConfig(c *gin.Context) {
 		return
 	}
 	var req struct {
-		TestURL string `json:"testUrl"`
+		Mode             string `json:"mode"`
+		URL              string `json:"url"`
+		User             string `json:"user"`
+		Password         string `json:"password"`
+		KeepExistingPass bool   `json:"keepExistingPass"`
+		TestURL          string `json:"testUrl"`
 	}
-	_ = c.ShouldBindJSON(&req)
-	status, latencyMs, err := h.proxyMgr.TestProxy(c.Request.Context(), req.TestURL)
+	if c.Request.Body != nil {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			fail(c, 400, "代理测试请求参数格式错误: "+err.Error())
+			return
+		}
+	}
+	hasDraftFields := strings.TrimSpace(req.URL) != "" || strings.TrimSpace(req.User) != "" || req.Password != ""
+	var draft *proxy.ProxyConfig
+	if strings.TrimSpace(req.Mode) != "" {
+		draft = &proxy.ProxyConfig{
+			Mode:     req.Mode,
+			URL:      req.URL,
+			User:     req.User,
+			Password: req.Password,
+		}
+	} else if hasDraftFields {
+		fail(c, 400, "测试草稿代理配置时必须指定 mode (none/system/manual)")
+		return
+	}
+	status, latencyMs, err := h.proxyMgr.TestProxyWithConfig(c.Request.Context(), draft, req.KeepExistingPass, req.TestURL)
 	if err != nil {
+		if errors.Is(err, proxy.ErrInvalidProxyTestInput) {
+			fail(c, 400, err.Error())
+			return
+		}
 		fail(c, 502, err.Error())
 		return
 	}
