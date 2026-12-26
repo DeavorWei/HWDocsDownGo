@@ -19,7 +19,7 @@
   - 支持 Windows 一键注册/注销 `HWToolICSLite://` 自定义 URL Protocol 与 `--dl-start` 静默拉起模式；
   - 支持一键拉取官网云端“离线下载队列”并入队。
 - 🔐 **Uniportal OAuth2 登录与 DPAPI 凭据加密 (`internal/auth`)**：
-  - 支持打开官方登录页 + `mtoken` 换取 25 分钟自动续期 SSO Token（`ssouuid` + SSO Cookie 自动注入爬虫与下载器）；
+  - 内嵌 Edge/Chrome 临时登录窗口（自动注入 `windowsprogram` UA 与 `window.external.intoProgram` 桥）完成网页登录后自动捕获 `mtoken`，换取 25 分钟自动续期 SSO Token（`ssouuid` + SSO Cookie 自动注入爬虫与下载器）；也保留手动粘贴 `mtoken` / Base64 回调载荷的回退流程，可用环境变量 `HWDOCS_LOGIN_BROWSER` 指定浏览器路径；
   - Windows 使用 DPAPI（`crypt32.dll`），非 Windows 使用本机派生 AES-256-GCM 加密存储 Cookie、mtoken、代理密码与 mTLS 私钥。
 - 🛡️ **网关安全防护兼容与智能熔断**：
   - 针对华为官方网关安全防护（WSF Check），支持在 Web 界面一键配置浏览器 Cookie 凭据；

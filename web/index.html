@@ -2353,8 +2353,8 @@
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-2 text-xs">
-                <button @click="startUniportalLogin" :disabled="authBusy" class="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg font-medium cursor-pointer">
-                  <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>打开官方登录窗口
+                <button @click="startUniportalLogin" :disabled="authBusy || authStatus.loginPending" class="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg font-medium cursor-pointer">
+                  <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>{{ authStatus.loginPending ? '等待登录完成…' : '打开官方登录窗口' }}
                 </button>
                 <button v-if="authStatus.loggedIn" @click="logoutUniportal" :disabled="authBusy" class="px-3.5 py-1.5 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-700 rounded-lg font-medium cursor-pointer">
                   退出登录
@@ -2370,6 +2370,12 @@
                 </a>
                 <span class="text-slate-400 font-mono">DeviceID: {{ authStatus.deviceId || '-' }}</span>
               </div>
+              <p v-if="authStatus.loginPending" class="text-xs text-emerald-600">
+                <i class="fa-solid fa-spinner fa-spin mr-1"></i>请在打开的登录窗口中完成华为账号登录，成功后会自动交换并保存凭据。
+              </p>
+              <p v-else-if="authStatus.loginError" class="text-xs text-amber-600">
+                {{ authStatus.loginError }}
+              </p>
               <div class="flex items-center gap-2">
                 <input
                   v-model="manualMToken"
@@ -2382,7 +2388,7 @@
                 </button>
               </div>
               <p class="text-[11px] text-slate-400">
-                支持直接粘贴原始 mtoken，或完整粘贴官方回调页中的 Base64 编码 intoProgram JSON 载荷（自动解码提取并绑定一次性 Nonce）。
+                点击【打开官方登录窗口】后，在窗口中完成华为账号登录会自动捕获 mtoken 并交换 SSO Token；也可继续手动粘贴原始 mtoken，或完整粘贴官方回调中的 Base64 编码 intoProgram JSON 载荷（自动解码提取并绑定一次性 Nonce）。
               </p>
             </div>
 
@@ -3054,15 +3060,44 @@
             return liveDup || !!oq.repeated;
           };
 
+          let authPollTimer = null;
+          const stopAuthPolling = () => {
+            if (authPollTimer) {
+              clearInterval(authPollTimer);
+              authPollTimer = null;
+            }
+          };
           const loadAuthStatus = async () => {
             try {
               const res = await fetch("/api/auth/status").then((r) => r.json());
               if (res.code === 0 && res.data) authStatus.value = res.data;
             } catch (e) {}
           };
+          const pollAuthStatus = async () => {
+            try {
+              const res = await fetch("/api/auth/status").then((r) => r.json());
+              if (res.code !== 0 || !res.data) return;
+              authStatus.value = res.data;
+              if (!res.data.loginPending) {
+                stopAuthPolling();
+                if (res.data.loggedIn) {
+                  authLoginNonce.value = "";
+                  authLoginURL.value = "";
+                  showToast("华为账号登录成功，凭据已使用 DPAPI 加密保存");
+                } else if (res.data.loginError) {
+                  showToast(res.data.loginError, "error");
+                }
+              }
+            } catch (e) {}
+          };
+          const startAuthPolling = () => {
+            stopAuthPolling();
+            authPollTimer = setInterval(pollAuthStatus, 1000);
+          };
           const startUniportalLogin = async () => {
             if (authBusy.value) return;
             authBusy.value = true;
+            stopAuthPolling();
             authLoginNonce.value = "";
             authLoginURL.value = "";
             try {
@@ -3074,10 +3109,19 @@
               if (res.code === 0 && res.data) {
                 authLoginNonce.value = res.data.nonce || "";
                 authLoginURL.value = res.data.loginUrl || "";
-                if (res.data.opened) {
+                if (res.data.warning) {
+                  authStatus.value = { ...authStatus.value, loginPending: false, loginError: res.data.warning };
+                  showToast(res.data.warning, "info");
+                } else if (res.data.autoCapture) {
+                  authStatus.value = { ...authStatus.value, loginPending: true, loginError: "" };
+                  showToast("已打开官方登录窗口，请在窗口中完成华为账号登录");
+                } else if (res.data.opened) {
                   showToast("已打开官方华为账号登录窗口");
                 } else {
                   showToast("未能自动拉起系统浏览器，请点击【手动打开登录链接】", "info");
+                }
+                if (res.data.autoCapture) {
+                  startAuthPolling();
                 }
               } else {
                 showToast(res.message || "打开登录窗口失败", "error");
@@ -3095,6 +3139,7 @@
               return;
             }
             authBusy.value = true;
+            stopAuthPolling();
             try {
               const payload = { mtoken: manualMToken.value.trim() };
               if (authLoginNonce.value) payload.nonce = authLoginNonce.value;
@@ -3123,6 +3168,7 @@
           const logoutUniportal = async () => {
             if (authBusy.value) return;
             authBusy.value = true;
+            stopAuthPolling();
             try {
               const res = await fetch("/api/auth/logout", { method: "POST" }).then((r) => r.json());
               if (res.code === 0) {
@@ -4992,6 +5038,7 @@
           onMounted(async () => {
             await loadSettings();
             await loadAuthStatus();
+            if (authStatus.value.loginPending) startAuthPolling();
             await loadBrowserDLStatus();
             await loadProxyConfig();
             await loadHOUPCertStatus();

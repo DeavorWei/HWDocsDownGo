@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -73,15 +74,17 @@ type UserInfo struct {
 
 // AuthStatus 前端展示的登录状态（绝不包含原始 mtoken 或 cookie）
 type AuthStatus struct {
-	LoggedIn    bool      `json:"loggedIn"`
-	HasMToken   bool      `json:"hasMToken"`
-	HasSSOUUID  bool      `json:"hasSsoUuid"`
-	UserName    string    `json:"userName,omitempty"`
-	UID         string    `json:"uid,omitempty"`
-	TokenExpiry time.Time `json:"tokenExpiry,omitempty"`
-	MTokenExp   time.Time `json:"mtokenExpiry,omitempty"`
-	DeviceID    string    `json:"deviceId"`
-	LoginURL    string    `json:"loginUrl"`
+	LoggedIn     bool      `json:"loggedIn"`
+	HasMToken    bool      `json:"hasMToken"`
+	HasSSOUUID   bool      `json:"hasSsoUuid"`
+	UserName     string    `json:"userName,omitempty"`
+	UID          string    `json:"uid,omitempty"`
+	TokenExpiry  time.Time `json:"tokenExpiry,omitempty"`
+	MTokenExp    time.Time `json:"mtokenExpiry,omitempty"`
+	DeviceID     string    `json:"deviceId"`
+	LoginPending bool      `json:"loginPending,omitempty"`
+	LoginError   string    `json:"loginError,omitempty"`
+	LoginURL     string    `json:"loginUrl"`
 }
 
 // UniportalAuth 对齐 ICSLite UniportalAuthorizationBusinessHandler
@@ -101,6 +104,16 @@ type UniportalAuth struct {
 	userInfo    UserInfo
 	nonces      map[string]time.Time
 	refreshLock sync.Mutex
+
+	// 内嵌浏览器登录窗口状态（loginAttempt 用于在取消/重开时忽略旧协程的收尾）
+	loginPending bool
+	loginError   string
+	loginCancel  context.CancelFunc
+	loginAttempt uint64
+
+	// 默认指向真实内嵌浏览器实现，单元测试可替换
+	loginBrowser func() (string, error)
+	loginCapture func(ctx context.Context, browserPath, loginURL string) (string, error)
 }
 
 // NewUniportalAuth 创建 UniportalAuth 并从数据库恢复 DPAPI 加密凭据
@@ -110,10 +123,12 @@ func NewUniportalAuth(repo *store.Repository) *UniportalAuth {
 		httpClient: &http.Client{
 			Timeout: 20 * time.Second,
 		},
-		tokenURL:  DefaultTokenURL,
-		logoutURL: DefaultLogoutURL,
-		deviceID:  GetDeviceID(),
-		nonces:    make(map[string]time.Time),
+		tokenURL:     DefaultTokenURL,
+		logoutURL:    DefaultLogoutURL,
+		deviceID:     GetDeviceID(),
+		nonces:       make(map[string]time.Time),
+		loginBrowser: findLoginBrowser,
+		loginCapture: captureLoginPayloadForBrowser,
 	}
 	a.loadFromRepo()
 	return a
@@ -275,6 +290,132 @@ func (a *UniportalAuth) VerifyAndConsumeNonce(nonce string) bool {
 	return valid
 }
 
+// ErrInteractiveLoginPending 表示已有内嵌登录窗口正在运行
+var ErrInteractiveLoginPending = errors.New("已有华为账号登录窗口正在进行，请先完成或关闭该窗口")
+
+// IsInteractiveLoginPending 返回当前是否有进行中的内嵌登录窗口
+func (a *UniportalAuth) IsInteractiveLoginPending() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.loginPending
+}
+
+// SetLoginError 记录登录提示/错误（供外部回退流程使用）
+func (a *UniportalAuth) SetLoginError(msg string) {
+	a.mu.Lock()
+	a.loginError = strings.TrimSpace(msg)
+	a.mu.Unlock()
+}
+
+// CancelInteractiveLogin 取消并关闭进行中的内嵌登录窗口，不改变已有登录态
+func (a *UniportalAuth) CancelInteractiveLogin() {
+	a.mu.Lock()
+	cancel := a.loginCancel
+	if a.loginPending {
+		a.loginAttempt++
+		a.loginPending = false
+		a.loginCancel = nil
+		a.loginError = ""
+	}
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// StartInteractiveLogin 启动内嵌 Chromium 登录窗口，在后台等待 intoProgram 回调并自动交换 mtoken。
+// 若系统没有 Edge/Chrome，返回 ErrNoLoginBrowser，调用方可回退到系统浏览器 + 手动粘贴 mtoken。
+func (a *UniportalAuth) StartInteractiveLogin(loginURL, nonce string) error {
+	if strings.TrimSpace(loginURL) == "" {
+		return fmt.Errorf("登录地址不能为空")
+	}
+	if strings.TrimSpace(nonce) == "" {
+		return fmt.Errorf("登录 Nonce 不能为空")
+	}
+	findBrowser := a.loginBrowser
+	if findBrowser == nil {
+		findBrowser = findLoginBrowser
+	}
+	browserPath, err := findBrowser()
+	if err != nil {
+		return err
+	}
+	capture := a.loginCapture
+	if capture == nil {
+		capture = captureLoginPayloadForBrowser
+	}
+
+	a.mu.Lock()
+	if a.loginPending {
+		a.mu.Unlock()
+		return ErrInteractiveLoginPending
+	}
+	a.loginAttempt++
+	attempt := a.loginAttempt
+	ctx, cancel := context.WithTimeout(context.Background(), nonceTTL)
+	a.loginPending = true
+	a.loginError = ""
+	a.loginCancel = cancel
+	a.mu.Unlock()
+
+	go a.runInteractiveLogin(ctx, attempt, browserPath, loginURL, nonce, capture)
+	return nil
+}
+
+func (a *UniportalAuth) runInteractiveLogin(
+	ctx context.Context,
+	attempt uint64,
+	browserPath, loginURL, nonce string,
+	capture func(context.Context, string, string) (string, error),
+) {
+	var loginErr error
+	defer func() {
+		a.mu.Lock()
+		current := a.loginAttempt == attempt
+		if current {
+			a.loginPending = false
+			a.loginCancel = nil
+			if loginErr != nil {
+				a.loginError = loginErr.Error()
+			} else {
+				a.loginError = ""
+			}
+		}
+		a.mu.Unlock()
+		if !current {
+			return
+		}
+		if loginErr != nil {
+			logger.Warn("华为账号窗口登录未完成", zap.String("error", loginErr.Error()))
+		} else {
+			logger.Info("华为账号窗口登录流程完成")
+		}
+	}()
+
+	payload, err := capture(ctx, browserPath, loginURL)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			loginErr = fmt.Errorf("登录超时，请重新打开登录窗口")
+			return
+		}
+		loginErr = err
+		return
+	}
+	if !a.VerifyAndConsumeNonce(nonce) {
+		if a.GetStatus().LoggedIn {
+			return
+		}
+		loginErr = fmt.Errorf("登录回调已失效，请重新打开登录窗口")
+		return
+	}
+	if err := a.ExchangeMToken(ctx, payload); err != nil {
+		loginErr = err
+	}
+}
+
 func (a *UniportalAuth) loadFromRepo() {
 	if a.repo == nil {
 		return
@@ -412,15 +553,17 @@ func (a *UniportalAuth) GetStatus() AuthStatus {
 	tokenValid := a.ssoCookie != "" && (a.tokenExp.IsZero() || now.Before(a.tokenExp))
 	mtokenValid := a.mtoken != "" && (a.mtokenExp.IsZero() || now.Before(a.mtokenExp))
 	return AuthStatus{
-		LoggedIn:    tokenValid,
-		HasMToken:   mtokenValid,
-		HasSSOUUID:  a.ssoUUID != "" && tokenValid,
-		UserName:    a.userInfo.UserName,
-		UID:         a.userInfo.UID,
-		TokenExpiry: a.tokenExp,
-		MTokenExp:   a.mtokenExp,
-		DeviceID:    a.deviceID,
-		LoginURL:    buildLoginURL("zh", a.deviceID),
+		LoggedIn:     tokenValid,
+		HasMToken:    mtokenValid,
+		HasSSOUUID:   a.ssoUUID != "" && tokenValid,
+		UserName:     a.userInfo.UserName,
+		UID:          a.userInfo.UID,
+		TokenExpiry:  a.tokenExp,
+		MTokenExp:    a.mtokenExp,
+		DeviceID:     a.deviceID,
+		LoginURL:     buildLoginURL("zh", a.deviceID),
+		LoginPending: a.loginPending,
+		LoginError:   a.loginError,
 	}
 }
 
@@ -692,6 +835,7 @@ func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefr
 	a.ssoUUID = parsed.Data.SSOUUID
 	a.ssoCookie = strings.Join(cookieParts, "; ")
 	a.tokenExp = now.Add(TokenTTL)
+	a.loginError = ""
 	a.userInfo = UserInfo{
 		UID:      uid,
 		UserName: userName,
@@ -738,6 +882,7 @@ func (a *UniportalAuth) RefreshIfNeeded(ctx context.Context) error {
 // Logout 调用官网注销并清空本地加密凭据。
 // mtoken 为空或已过期时仅清理本地凭据，不发起网络请求。
 func (a *UniportalAuth) Logout(ctx context.Context) error {
+	a.CancelInteractiveLogin()
 	// 与登录/续期串行化，避免注销完成后在途续期又写回短期凭据
 	a.refreshLock.Lock()
 	defer a.refreshLock.Unlock()
@@ -801,6 +946,7 @@ func (a *UniportalAuth) clearCredentials() {
 	a.ssoCookie = ""
 	a.tokenExp = time.Time{}
 	a.userInfo = UserInfo{}
+	a.loginError = ""
 	a.persistLocked()
 	a.mu.Unlock()
 }

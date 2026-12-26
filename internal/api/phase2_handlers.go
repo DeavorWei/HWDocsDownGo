@@ -57,6 +57,10 @@ func (h *ServerHandler) StartAuthLogin(c *gin.Context) {
 		OpenWindow bool   `json:"openWindow"`
 	}
 	_ = c.ShouldBindJSON(&req)
+	if req.OpenWindow && h.uniportalAuth.IsInteractiveLoginPending() {
+		fail(c, 409, "已有华为账号登录窗口正在进行，请先完成或关闭该窗口")
+		return
+	}
 	nonce, err := h.uniportalAuth.NewLoginNonce()
 	if err != nil {
 		fail(c, 500, "生成登录 Nonce 失败: "+err.Error())
@@ -65,17 +69,38 @@ func (h *ServerHandler) StartAuthLogin(c *gin.Context) {
 	loginURL := h.uniportalAuth.BuildLoginURL(req.Lang)
 	logger.Info("API 启动 Uniportal OAuth2 登录流程", zap.String("lang", req.Lang), zap.Bool("openWindow", req.OpenWindow))
 	opened := false
+	autoCapture := false
+	warning := ""
 	if req.OpenWindow {
-		if oErr := auth.OpenLoginWindow(loginURL); oErr != nil {
-			logger.Warn("打开系统浏览器登录窗口失败", zap.Error(oErr))
-		} else {
+		startErr := h.uniportalAuth.StartInteractiveLogin(loginURL, nonce)
+		switch {
+		case startErr == nil:
 			opened = true
+			autoCapture = true
+		case errors.Is(startErr, auth.ErrInteractiveLoginPending):
+			fail(c, 409, "已有华为账号登录窗口正在进行，请先完成或关闭该窗口")
+			return
+		case errors.Is(startErr, auth.ErrNoLoginBrowser):
+			if oErr := auth.OpenLoginWindow(loginURL); oErr != nil {
+				logger.Warn("打开系统浏览器登录窗口失败", zap.Error(oErr))
+				warning = "未找到 Edge/Chrome，且无法自动拉起系统浏览器，请手动打开登录链接并粘贴 mtoken"
+			} else {
+				opened = true
+				warning = "未找到可内嵌的 Edge/Chrome，无法自动接收登录结果：请登录后手动粘贴 mtoken 或 intoProgram 载荷"
+			}
+			h.uniportalAuth.SetLoginError(warning)
+		default:
+			logger.Warn("启动内嵌登录窗口失败", zap.Error(startErr))
+			fail(c, 500, "启动登录窗口失败: "+startErr.Error())
+			return
 		}
 	}
 	success(c, gin.H{
-		"loginUrl": loginURL,
-		"nonce":    nonce,
-		"opened":   opened,
+		"loginUrl":    loginURL,
+		"nonce":       nonce,
+		"opened":      opened,
+		"autoCapture": autoCapture,
+		"warning":     warning,
 	})
 }
 
@@ -99,6 +124,8 @@ func (h *ServerHandler) AuthMTokenCallback(c *gin.Context) {
 			return
 		}
 	}
+	// 手动提交时关闭可能仍打开的内嵌登录窗口，避免并发回调
+	h.uniportalAuth.CancelInteractiveLogin()
 	if err := h.uniportalAuth.ExchangeMToken(c.Request.Context(), req.MToken); err != nil {
 		fail(c, 401, err.Error())
 		return
