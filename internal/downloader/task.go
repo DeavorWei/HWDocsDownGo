@@ -176,7 +176,7 @@ func (r *DownloadTaskRunner) tlsConfigForURL(rawURL string) *tls.Config {
 			}
 		}
 	}
-	return &tls.Config{InsecureSkipVerify: true}
+	return &tls.Config{MinVersion: tls.VersionTLS12}
 }
 
 func isHuaweiCookieHost(host string) bool {
@@ -483,7 +483,7 @@ func newDownloadHttpClientWithTraceTLS(timeout time.Duration, maxIdleConns int, 
 
 func newDownloadHttpClientWithTraceTLSReapply(timeout time.Duration, maxIdleConns int, tlsCfg *tls.Config, reapply func(*http.Request)) (*http.Client, *[]http.Header) {
 	if tlsCfg == nil {
-		tlsCfg = &tls.Config{InsecureSkipVerify: true}
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	var redirectHeaders []http.Header
 	var mu sync.Mutex

@@ -76,7 +76,7 @@ func MapErrorCodeMessage(code, descZh, descEn string) string {
 	return ""
 }
 
-// ExtractHOUP401ErrorCode 解析 HOUP 401 响应体中的 {"errorCode":"107"} 或 {"code":"..."} 错误码
+// ExtractHOUP401ErrorCode 对齐 ICSLite isLoginError：仅当 HOUP 401 响应体显式携带 errorCode=="107" 时返回 "107"，其余保留 HTTP 401
 func ExtractHOUP401ErrorCode(body []byte) string {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
@@ -88,13 +88,15 @@ func ExtractHOUP401ErrorCode(body []byte) string {
 	}
 	for _, key := range []string{"errorCode", "errCode", "code"} {
 		if raw, ok := payload[key]; ok && raw != nil {
+			var s string
 			switch v := raw.(type) {
 			case string:
-				if s := strings.TrimSpace(v); s != "" {
-					return s
-				}
+				s = strings.TrimSpace(v)
 			case float64:
-				return strconv.FormatInt(int64(v), 10)
+				s = strconv.FormatInt(int64(v), 10)
+			}
+			if s == "107" {
+				return "107"
 			}
 		}
 	}

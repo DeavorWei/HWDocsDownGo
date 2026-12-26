@@ -219,19 +219,33 @@ type namedZipFile struct {
 	low  string
 }
 
+func isPureASCIIBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizedZipEntryName(f *zip.File) string {
 	if f == nil {
 		return ""
 	}
-	name := strings.ReplaceAll(f.Name, "\\", "/")
-	name = strings.TrimPrefix(name, "/")
-	// 仅在条目名不是有效 UTF-8 时执行 GBK 解码，避免未置 UTF-8 标志位但本身是 UTF-8 的中文路径被误解为乱码
-	if !utf8.ValidString(name) {
-		if decoded := decodeGBKBytes([]byte(name)); decoded != "" {
-			name = strings.ReplaceAll(decoded, "\\", "/")
-			name = strings.TrimPrefix(name, "/")
+	raw := f.Name
+	name := raw
+	if raw != "" && !isPureASCIIBytes(raw) {
+		// 对齐 downloader：未置 ZIP UTF-8 标志位 (Flags & 0x800) 且非纯 ASCII 时优先按 GBK 解码，
+		// 避免 0xC2 0x80 等碰巧符合 UTF-8 规则的 GBK 字节序列误判；若显式带 UTF-8 标志位则保持 UTF-8。
+		utf8FlagSet := (f.Flags&0x800) != 0 && !f.NonUTF8
+		if !utf8FlagSet || !utf8.ValidString(raw) {
+			if decoded := decodeGBKBytes([]byte(raw)); decoded != "" {
+				name = decoded
+			}
 		}
 	}
+	name = strings.ReplaceAll(name, "\\", "/")
+	name = strings.TrimPrefix(name, "/")
 	return name
 }
 
@@ -611,16 +625,22 @@ func (c *hwicsContext) loadPidMeta() {
 			if id != "" {
 				name := elemAttr(el, "name", "title", "value", "displayname")
 				tags := make(map[string]bool)
-				for _, ch := range el.children {
-					for _, attrKey := range []string{"id", "value", "metavalueid"} {
-						if tv := elemAttr(ch, attrKey); tv != "" {
-							tags[tv] = true
+				// 递归收集 <pid> 下直接子节点与 <tags><tag metanameid="..." valueid="..."/></tags> 嵌套标签
+				var collectTags func(*xmlElem)
+				collectTags = func(node *xmlElem) {
+					for _, ch := range node.children {
+						for _, attrKey := range []string{"valueid", "metavalueid", "id", "value"} {
+							if tv := elemAttr(ch, attrKey); tv != "" {
+								tags[tv] = true
+							}
 						}
-					}
-					if txt := strings.TrimSpace(ch.text); txt != "" {
-						tags[txt] = true
+						if txt := strings.TrimSpace(ch.text); txt != "" {
+							tags[txt] = true
+						}
+						collectTags(ch)
 					}
 				}
+				collectTags(el)
 				if _, exists := c.pids[id]; !exists {
 					c.pidOrder = append(c.pidOrder, id)
 				}
@@ -828,6 +848,33 @@ func (c *hwicsContext) resolveInclude(ref string, el *xmlElem, visited map[strin
 	return nil, false
 }
 
+func pidMatchesIncludeExpr(tags map[string]bool, expr string) bool {
+	if len(tags) == 0 {
+		return false
+	}
+	groups := strings.Split(expr, ";")
+	hasGroup := false
+	for _, g := range groups {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		hasGroup = true
+		matchedGroup := false
+		for _, val := range strings.Split(g, ",") {
+			val = strings.TrimSpace(val)
+			if val != "" && tags[val] {
+				matchedGroup = true
+				break
+			}
+		}
+		if !matchedGroup {
+			return false
+		}
+	}
+	return hasGroup
+}
+
 func (c *hwicsContext) expandDocNavElement(el *xmlElem, visited map[string]bool) []TOCNode {
 	if el == nil || c.nodeBudget <= 0 {
 		return nil
@@ -841,14 +888,14 @@ func (c *hwicsContext) expandDocNavElement(el *xmlElem, visited map[string]bool)
 		return out
 	}
 
-	// 动态文档节点：<doc type="dynamic" includemetavalueid="..."> 从 pid_meta.xml 按标签展开
+	// 动态文档节点：<doc type="dynamic" includemetavalueid="..."> 从 pid_meta.xml 按 ";"(交集) 与 ","(组内并集) 语义展开
 	if tag == "doc" && strings.EqualFold(elemAttr(el, "type"), "dynamic") {
-		incTag := elemAttr(el, "includemetavalueid")
-		if incTag != "" && len(c.pidOrder) > 0 {
+		incExpr := strings.TrimSpace(elemAttr(el, "includemetavalueid"))
+		if incExpr != "" && len(c.pidOrder) > 0 {
 			var dynNodes []TOCNode
 			for _, pid := range c.pidOrder {
 				pm := c.pids[pid]
-				if !pm.Tags[incTag] {
+				if !pidMatchesIncludeExpr(pm.Tags, incExpr) {
 					continue
 				}
 				mapNodes, _ := c.resolveMapRef(pid, visited, 1)

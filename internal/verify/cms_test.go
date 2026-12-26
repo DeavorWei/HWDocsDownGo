@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto"
@@ -520,10 +521,41 @@ func TestVerifierErrorCodesAndCRLTLSUpdate(t *testing.T) {
 	if _, err := crlMgr.Update(context.Background()); err == nil {
 		t.Fatal("expected CRLManager.Update to verify TLS cert by default")
 	}
-	// 设置 RootCAs 后成功拉取并落盘
+	// 设置 RootCAs 后成功拉取并落盘（覆盖直接 DER 与华为官方 libsign.zip 两种格式）
 	crlMgr.SetRootCAs(pool)
 	cnt, err := crlMgr.Update(context.Background())
 	if err != nil || cnt != 1 || !crlMgr.IsRevoked(big.NewInt(12345)) {
 		t.Fatalf("CRLManager.Update with RootCAs failed: cnt=%d err=%v", cnt, err)
+	}
+
+	// 验证 libsign.zip（内含 libsign_crls.crl）自动解压加载
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	zf, _ := zw.Create("libsign_crls.crl")
+	_, _ = zf.Write(crlDER)
+	_ = zw.Close()
+
+	crlMgrZip := NewCRLManager(t.TempDir())
+	crlMgrZip.SetIssuerCerts([]*x509.Certificate{caCert})
+	if err := crlMgrZip.LoadCRLBytes(zipBuf.Bytes()); err != nil || !crlMgrZip.IsRevoked(big.NewInt(12345)) {
+		t.Fatalf("LoadCRLBytes failed on libsign.zip bundle: err=%v count=%d", err, crlMgrZip.Count())
+	}
+
+	// 验证 TSA/CA 角色对 SUPERSEDED(4) 吊销原因码豁免，而叶子签名者仍判吊销
+	supersededCRL, _ := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number: big.NewInt(3), ThisUpdate: time.Now().Add(-time.Hour), NextUpdate: time.Now().Add(time.Hour),
+		RevokedCertificateEntries: []x509.RevocationListEntry{
+			{SerialNumber: big.NewInt(50), RevocationTime: time.Now().Add(-time.Minute), ReasonCode: 4},
+		},
+	}, caCert, caKey)
+	if err := crlMgrZip.LoadCRLBytes(supersededCRL); err != nil {
+		t.Fatal(err)
+	}
+	srvCert, _ := x509.ParseCertificate(srvDER)
+	if !crlMgrZip.IsRevokedAtForRole(srvCert, time.Now().UTC(), false) {
+		t.Fatal("leaf cert with superseded reason should still be revoked")
+	}
+	if crlMgrZip.IsRevokedAtForRole(srvCert, time.Now().UTC(), true) {
+		t.Fatal("TSA/CA cert with superseded(4) reason must be exempted per ICSLite CrlWrapper")
 	}
 }

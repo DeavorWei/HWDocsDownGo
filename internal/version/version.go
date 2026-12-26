@@ -559,8 +559,8 @@ func CanAutoUpgrade(local, online DocVersionInfo) (bool, error) {
 		return false, fmt.Errorf("autoUpdate disabled or missing: fromMe=%q toMe=%q", fromMe, toMe)
 	}
 
-	// 3. 其中一方为 ALL 而另一方不是时拒绝跨级混升
-	if (fromMe == "ALL") != (toMe == "ALL") {
+	// 3. 对齐 HdxLibUpgradeUtils.prodVerOneIsAllButOtherNot：仅当本地为 ALL 而在线不是 ALL 时拒绝（允许本地非 ALL 升往在线 ALL）
+	if fromMe == "ALL" && toMe != "ALL" {
 		return false, fmt.Errorf("autoUpdate ALL mismatch: fromMe=%s toMe=%s", fromMe, toMe)
 	}
 
@@ -627,10 +627,14 @@ func CanAutoUpgrade(local, online DocVersionInfo) (bool, error) {
 }
 
 func hwicsVersionFamily(prodVer string) string {
+	v := strings.TrimSpace(prodVer)
+	if v == "" {
+		return ""
+	}
 	switch {
-	case IsVRC(prodVer):
+	case IsVRC(v):
 		return "VRC"
-	case IsDOT(prodVer):
+	case IsDOT(v):
 		return "DOT"
 	default:
 		return "OTHER"
@@ -701,9 +705,12 @@ func CanHWICSUpgrade(local, online DocVersionInfo) (bool, error) {
 		return false, nil
 	}
 
-	// 版本族必须一致（VRC / DOT / OTHER，对齐 LocalIcsLibFilter 分组比较，防止跨族误升）
+	// 版本族必须非空且一致（VRC / DOT / OTHER，对齐 VersionUtils.isOtherIcsVersion 拒绝空白版本号）
 	localFam := hwicsVersionFamily(local.ProductVersion)
 	onlineFam := hwicsVersionFamily(online.ProductVersion)
+	if localFam == "" || onlineFam == "" {
+		return false, fmt.Errorf("empty HWICS productVersion: local=%q online=%q", local.ProductVersion, online.ProductVersion)
+	}
 	if localFam != onlineFam {
 		return false, fmt.Errorf("HWICS productVersion family mismatch: %s(%s) vs %s(%s)", local.ProductVersion, localFam, online.ProductVersion, onlineFam)
 	}

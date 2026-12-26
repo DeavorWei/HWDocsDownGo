@@ -1473,6 +1473,7 @@
                   </select>
                   <select
                     v-model="houpSelectedVersionId"
+                    @change="onHOUPVersionChange"
                     :disabled="houpVersions.length === 0"
                     class="px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
                   >
@@ -3585,6 +3586,11 @@
               houpLoadingCount.value = Math.max(0, houpLoadingCount.value - 1);
             }
           };
+          const onHOUPVersionChange = () => {
+            houpFileSeq++;
+            houpFiles.value = [];
+            houpResult.value = "";
+          };
           const searchHOUPFiles = async () => {
             if (!houpSelectedProductId.value) {
               showToast("请先选择产品", "error");
@@ -3610,7 +3616,12 @@
                   versionName: verObj ? verObj.name : "",
                 }),
               }).then((r) => r.json());
-              if (seq !== houpFileSeq || houpDomain.value !== targetDomain || houpSelectedProductId.value !== targetProd) return;
+              if (
+                seq !== houpFileSeq ||
+                houpDomain.value !== targetDomain ||
+                houpSelectedProductId.value !== targetProd ||
+                houpSelectedVersionId.value !== targetVer
+              ) return;
               if (res.code === 0) {
                 houpFiles.value = normalizeHOUPFileRows(res.data);
                 houpResult.value = JSON.stringify(res.data, null, 2);
@@ -3699,29 +3710,46 @@
             } catch (e) {}
           };
           const isFavorite = (nid) => favorites.value.some((f) => f.nid === nid);
+          const favBusy = ref(false);
           const toggleFavorite = async (doc) => {
-            if (isFavorite(doc.nid)) {
-              await fetch(`/api/favorites/${encodeURIComponent(doc.nid)}`, { method: "DELETE" });
-              showToast("已取消收藏");
-            } else {
-              await fetch("/api/favorites", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  nid: doc.nid,
-                  docName: doc.name,
-                  productName: doc.productName,
-                  productVersion: doc.versionName,
-                  libId: doc.libId || "",
-                  libVersion: doc.libVersion || "",
-                  lang: doc.lang || "zh",
-                  downloadUrl: doc.downloadUrl || "",
-                  autoUpdate: true,
-                }),
-              });
-              showToast("已收藏并开启自动更新巡检");
+            if (favBusy.value || !doc || !doc.nid) return;
+            favBusy.value = true;
+            try {
+              if (isFavorite(doc.nid)) {
+                const res = await fetch(`/api/favorites/${encodeURIComponent(doc.nid)}`, { method: "DELETE" }).then((r) => r.json());
+                if (res.code === 0) {
+                  showToast("已取消收藏");
+                } else {
+                  showToast(res.message || "取消收藏失败", "error");
+                }
+              } else {
+                const res = await fetch("/api/favorites", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    nid: doc.nid,
+                    docName: doc.name,
+                    productName: doc.productName,
+                    productVersion: doc.versionName,
+                    libId: doc.libId || "",
+                    libVersion: doc.libVersion || "",
+                    lang: doc.lang || "zh",
+                    downloadUrl: doc.downloadUrl || "",
+                    autoUpdate: true,
+                  }),
+                }).then((r) => r.json());
+                if (res.code === 0) {
+                  showToast("已收藏并开启自动更新巡检");
+                } else {
+                  showToast(res.message || "收藏失败", "error");
+                }
+              }
+              await loadFavorites();
+            } catch (e) {
+              showToast("收藏操作异常: " + e.message, "error");
+            } finally {
+              favBusy.value = false;
             }
-            loadFavorites();
           };
           const loadScheduleJobs = async () => {
             try {
@@ -3739,10 +3767,11 @@
             if (res.code === 0) showToast(`CRL 已刷新，吊销记录数: ${res.data.revokedCount}`);
             else showToast(res.message || "CRL 刷新失败", "error");
           };
-          const flattenTOCNodes = (nodes, depth = 0, out = []) => {
+          const flattenTOCNodes = (nodes, depth = 0, out = [], pathPrefix = "") => {
             (nodes || []).forEach((n, idx) => {
-              out.push({ key: `${depth}-${idx}-${n.title}`, title: n.title, url: n.url, depth });
-              if (n.children && n.children.length) flattenTOCNodes(n.children, depth + 1, out);
+              const nodePath = pathPrefix ? `${pathPrefix}.${idx}` : `${idx}`;
+              out.push({ key: `${nodePath}-${n.title || ""}`, title: n.title, url: n.url, depth });
+              if (n.children && n.children.length) flattenTOCNodes(n.children, depth + 1, out, nodePath);
             });
             return out;
           };
@@ -4133,7 +4162,9 @@
             loadDocuments();
           };
 
+          let docLoadSeq = 0;
           const loadDocuments = async () => {
+            const seq = ++docLoadSeq;
             loadingDocs.value = true;
             try {
               const params = new URLSearchParams({
@@ -4159,14 +4190,15 @@
               const res = await fetch(`/api/documents?${params}`).then((r) =>
                 r.json(),
               );
+              if (seq !== docLoadSeq) return;
               if (res.code === 0 && res.data) {
                 docList.value = res.data.items || [];
                 docPagination.value.total = res.data.total || 0;
               }
             } catch (e) {
-              showToast("加载文档列表失败: " + e.message, "error");
+              if (seq === docLoadSeq) showToast("加载文档列表失败: " + e.message, "error");
             } finally {
-              loadingDocs.value = false;
+              if (seq === docLoadSeq) loadingDocs.value = false;
             }
           };
 
@@ -5043,6 +5075,7 @@
             onSearchKeyUp,
             toggleRegexMode,
             resetFilters,
+            loadDocuments,
             changePage,
             jumpPageInput,
             totalPages,
@@ -5153,6 +5186,7 @@
             onHOUPDomainChange,
             onHOUPProductLineChange,
             onHOUPProductChange,
+            onHOUPVersionChange,
             searchHOUPFiles,
             downloadHOUPFile,
             selectHOUPSuggestItem,

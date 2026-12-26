@@ -184,6 +184,20 @@ func TestCanAutoUpgradeStrictContracts(t *testing.T) {
 	if !okAll || bestAll == nil || bestAll.LibVersion != "03" {
 		t.Fatalf("expected ALL/ALL to select highest LibVersion 03 regardless of lower ProductVersion, got %+v ok=%v", bestAll, okAll)
 	}
+
+	// 9. 单向 ALL 约束：允许本地非 ALL 升往在线 ALL，拒绝本地 ALL 升往在线非 ALL
+	if ok, err := CanAutoUpgrade(
+		DocVersionInfo{Format: "HDX", LibID: "L1", ProductVersion: "V300R024C00", LibVersion: "01", AutoUpdateFromMe: "C", AutoUpdateToMe: "C"},
+		DocVersionInfo{Format: "HDX", LibID: "L1", ProductVersion: "V300R025C00", LibVersion: "02", AutoUpdateFromMe: "ALL", AutoUpdateToMe: "ALL"},
+	); err != nil || !ok {
+		t.Fatalf("expected local non-ALL -> online ALL allowed per Java HdxLibUpgradeUtils, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := CanAutoUpgrade(
+		DocVersionInfo{Format: "HDX", LibID: "L1", ProductVersion: "V300R024C00", LibVersion: "01", AutoUpdateFromMe: "ALL", AutoUpdateToMe: "ALL"},
+		DocVersionInfo{Format: "HDX", LibID: "L1", ProductVersion: "V300R025C00", LibVersion: "02", AutoUpdateFromMe: "C", AutoUpdateToMe: "C"},
+	); err == nil || ok {
+		t.Fatalf("expected local ALL -> online non-ALL rejected, got ok=%v err=%v", ok, err)
+	}
 }
 
 func TestHWICSUpgradeAndMilestoneTruncation(t *testing.T) {

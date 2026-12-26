@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -198,11 +199,69 @@ func parseSingleCRL(der []byte) (*parsedCRL, error) {
 	}, nil
 }
 
+const maxCRLZipExtractBytes = 10 * 1024 * 1024
+
+// extractCRLAndCertsFromZip 对齐 ICSLite CrlUpdateServiceHandler：华为官方 CRL 端点下发 libsign.zip，
+// 内含 libsign_crls.crl 与可能的 CA 证书文件，需自动检测 ZIP 魔数并安全解压提取。
+func extractCRLAndCertsFromZip(raw []byte) ([]*parsedCRL, []*x509.Certificate, bool, error) {
+	if len(raw) < 4 || raw[0] != 'P' || raw[1] != 'K' || raw[2] != 0x03 || raw[3] != 0x04 {
+		return nil, nil, false, nil
+	}
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return nil, nil, true, fmt.Errorf("打开 CRL ZIP 包失败: %w", err)
+	}
+	var lists []*parsedCRL
+	var certs []*x509.Certificate
+	var totalRead int64
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		ext := filepath.Ext(f.Name)
+		lowExt := string(bytes.ToLower([]byte(ext)))
+		if lowExt != ".crl" && lowExt != ".crt" && lowExt != ".cer" && lowExt != ".pem" {
+			continue
+		}
+		rc, oErr := f.Open()
+		if oErr != nil {
+			return nil, nil, true, oErr
+		}
+		remain := maxCRLZipExtractBytes - totalRead
+		if remain <= 0 {
+			_ = rc.Close()
+			return nil, nil, true, fmt.Errorf("CRL ZIP 解压体积超出安全上限 (%d 字节)", maxCRLZipExtractBytes)
+		}
+		entryBytes, rErr := io.ReadAll(io.LimitReader(rc, remain+1))
+		_ = rc.Close()
+		if rErr != nil {
+			return nil, nil, true, rErr
+		}
+		totalRead += int64(len(entryBytes))
+		if totalRead > maxCRLZipExtractBytes {
+			return nil, nil, true, fmt.Errorf("CRL ZIP 解压体积超出安全上限 (%d 字节)", maxCRLZipExtractBytes)
+		}
+		if subLists, subCerts, pErr := parseCRLAndCertBundle(entryBytes); pErr == nil {
+			lists = append(lists, subLists...)
+			certs = append(certs, subCerts...)
+		} else if cert, cErr := x509.ParseCertificate(entryBytes); cErr == nil {
+			certs = append(certs, cert)
+		}
+	}
+	if len(lists) == 0 {
+		return nil, nil, true, fmt.Errorf("CRL ZIP 包中未解析出有效 CRL 条目")
+	}
+	return lists, certs, true, nil
+}
+
 // parseCRLAndCertBundle 对齐 ICSLite FileToX509.extractCRLsAndCerts：
-// 华为官方 libsign_crls.crl 为多个 DER/PEM X.509 CRL 与中间 CA 证书串联混装包，需同时提取 CRL 与证书。
+// 华为官方 libsign_crls.crl 为多个 DER/PEM X.509 CRL 与中间 CA 证书串联混装包（亦支持官方 libsign.zip），需同时提取 CRL 与证书。
 func parseCRLAndCertBundle(raw []byte) ([]*parsedCRL, []*x509.Certificate, error) {
 	if len(raw) == 0 {
 		return nil, nil, fmt.Errorf("CRL 数据为空")
+	}
+	if zLists, zCerts, isZip, zErr := extractCRLAndCertsFromZip(raw); isZip {
+		return zLists, zCerts, zErr
 	}
 	var lists []*parsedCRL
 	var certs []*x509.Certificate
@@ -420,9 +479,15 @@ func (m *CRLManager) Update(ctx context.Context) (int, error) {
 	return m.Count(), nil
 }
 
-// IsRevokedAt 按证书签发者 + 序列号 + 验证时间点核验是否已吊销（对齐 ICSLite CrlWrapper.isRevoked）：
-// 若证书在吊销时间点之前完成可信 TSA 签名，则不判为吊销；且不同签发者的同序列号互不污染。
+// IsRevokedAt 按证书签发者 + 序列号 + 验证时间点核验是否已吊销（默认作为叶子签名证书校验）
 func (m *CRLManager) IsRevokedAt(cert *x509.Certificate, at time.Time) bool {
+	return m.IsRevokedAtForRole(cert, at, false)
+}
+
+// IsRevokedAtForRole 对齐 ICSLite CrlWrapper.isRevoked：
+// - 使用严格 revocationTime < verifyTime 判断（签发于吊销时间点之前或当时的合法 TSA 签名不被回溯吊销）；
+// - 对 TSA/CA 证书，豁免非密钥泄露类原因码 AFFILIATION_CHANGED(3) / SUPERSEDED(4) / CESSATION_OF_OPERATION(5)。
+func (m *CRLManager) IsRevokedAtForRole(cert *x509.Certificate, at time.Time, isTSAOrCA bool) bool {
 	if cert == nil || cert.SerialNumber == nil {
 		return false
 	}
@@ -432,7 +497,6 @@ func (m *CRLManager) IsRevokedAt(cert *x509.Certificate, at time.Time) bool {
 	bucket := m.revokedByIssuer[ikey]
 	entry, found := bucket[sKey]
 	if !found && len(cert.RawIssuer) > 0 {
-		// 兼容仅有 IssuerName 键的场景
 		if nameBucket := m.revokedByIssuer["name:"+cert.Issuer.String()]; nameBucket != nil {
 			entry, found = nameBucket[sKey]
 		}
@@ -441,10 +505,16 @@ func (m *CRLManager) IsRevokedAt(cert *x509.Certificate, at time.Time) bool {
 	if !found {
 		return false
 	}
+	if isTSAOrCA {
+		switch entry.ReasonCode {
+		case 3, 4, 5: // affiliationChanged, superseded, cessationOfOperation
+			return false
+		}
+	}
 	if entry.RevocationTime.IsZero() || at.IsZero() {
 		return true
 	}
-	return !at.UTC().Before(entry.RevocationTime.UTC())
+	return at.UTC().After(entry.RevocationTime.UTC())
 }
 
 // IsRevoked 兼容旧接口：检查任意签发者下是否存在该序列号的吊销记录

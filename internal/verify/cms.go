@@ -152,13 +152,13 @@ func VerifyCMSDetachedFileWithOptions(filePath, sigPath string, opts CMSVerifyOp
 		verifyTime = time.Now().UTC()
 	}
 
-	// 按签发者与校验时间点核验 CRL 吊销状态（签名者证书与证书链中的全部证书）
+	// 按签发者、证书角色与校验时间点核验 CRL 吊销状态（签名者证书与证书链中的全部证书）
 	if opts.CRL != nil {
-		if opts.CRL.IsRevokedAt(signer, verifyTime) {
+		if opts.CRL.IsRevokedAtForRole(signer, verifyTime, false) {
 			return "", fmt.Errorf("%w: CMS 签名证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, signer.SerialNumber.String())
 		}
 		for _, cert := range p7.Certificates {
-			if opts.CRL.IsRevokedAt(cert, verifyTime) {
+			if opts.CRL.IsRevokedAtForRole(cert, verifyTime, cert.IsCA) {
 				return "", fmt.Errorf("%w: CMS 证书链中证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, cert.SerialNumber.String())
 			}
 		}
@@ -342,11 +342,11 @@ func extractAndVerifyTimestamp(si *asn1SignerInfo, trustStore *x509.CertPool, cr
 
 	genTime := tstInfo.GenTime.UTC()
 	if crl != nil {
-		if crl.IsRevokedAt(tsaSigner, genTime) {
+		if crl.IsRevokedAtForRole(tsaSigner, genTime, true) {
 			return time.Time{}, false, fmt.Errorf("%w: TSA 签名证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, tsaSigner.SerialNumber.String())
 		}
 		for _, cert := range tsP7.Certificates {
-			if crl.IsRevokedAt(cert, genTime) {
+			if crl.IsRevokedAtForRole(cert, genTime, true) {
 				return time.Time{}, false, fmt.Errorf("%w: TSA 证书链中证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, cert.SerialNumber.String())
 			}
 		}

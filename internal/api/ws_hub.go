@@ -78,9 +78,11 @@ func (h *WSHub) Broadcast(data interface{}) {
 	}
 }
 
-// WritePump 独立的客户端写泵（确保每个连接串行写入）
+// WritePump 独立的客户端写泵（确保每个连接串行写入并周期发送 Ping 保活，防止 60s 读超时误断空闲连接）
 func (c *WSClient) WritePump() {
+	pingTicker := time.NewTicker(30 * time.Second)
 	defer func() {
+		pingTicker.Stop()
 		c.hub.mu.Lock()
 		delete(c.hub.clients, c)
 		c.hub.mu.Unlock()
@@ -88,10 +90,23 @@ func (c *WSClient) WritePump() {
 		_ = c.conn.Close()
 	}()
 
-	for msg := range c.send {
-		_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-			break
+	for {
+		select {
+		case msg, ok := <-c.send:
+			if !ok {
+				_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-pingTicker.C:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
 		}
 	}
 }

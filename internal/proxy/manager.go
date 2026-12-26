@@ -222,6 +222,13 @@ func resolveProxyURL(mode, rawURL, user, pass string, req *http.Request, allowLo
 	}
 }
 
+func stripIPZone(h string) string {
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		return h[:idx]
+	}
+	return h
+}
+
 func isRestrictedTestIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -230,11 +237,24 @@ func isRestrictedTestIP(ip net.IP) bool {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
-		// 拦截 CGNAT 100.64.0.0/10 与 169.254.0.0/16 云元数据地址
+		// 拦截 0.0.0.0/8 (this-network)、CGNAT 100.64.0.0/10、169.254.0.0/16 云元数据、
+		// 192.0.0.0/24 (IETF 协议保留)、198.18.0.0/15 (基准测试) 与 240.0.0.0/4 (保留段)
+		if ip4[0] == 0 {
+			return true
+		}
 		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
 			return true
 		}
 		if ip4[0] == 169 && ip4[1] == 254 {
+			return true
+		}
+		if ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 0 {
+			return true
+		}
+		if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+			return true
+		}
+		if ip4[0] >= 240 {
 			return true
 		}
 	}
@@ -245,7 +265,7 @@ func isRestrictedTestHost(host string) bool {
 	if isLoopbackHost(host) {
 		return true
 	}
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	h := stripIPZone(strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), "."))
 	if ip := net.ParseIP(h); isRestrictedTestIP(ip) {
 		return true
 	}
@@ -296,7 +316,7 @@ func parseLegacyIPv4(h string) net.IP {
 }
 
 func isLoopbackHost(host string) bool {
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	h := stripIPZone(strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), "."))
 	if h == "" {
 		return false
 	}
@@ -343,24 +363,35 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 	allowLoopback := m.allowLoopbackTest
 	m.mu.RUnlock()
 
-	targetHost := parsedTarget.Hostname()
-	if !allowLoopback {
-		if isRestrictedTestHost(targetHost) {
-			return 0, 0, fmt.Errorf("%w: 测试地址不允许指向本机回环、私有内网或链路本地地址 (%s)", ErrInvalidProxyTestInput, targetHost)
+	validateTestTarget := func(target *url.URL) error {
+		if target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+			return fmt.Errorf("%w: 无效的测试地址（仅允许 http/https URL）", ErrInvalidProxyTestInput)
 		}
-		// 对域名做短超时本地 DNS 解析预检：若解析结果包含回环/私网/云元数据地址立即拒绝（解析失败时不阻断，兼容仅代理侧可解析的域名）
-		if net.ParseIP(strings.TrimRight(targetHost, ".")) == nil {
+		if allowLoopback {
+			return nil
+		}
+		th := target.Hostname()
+		if isRestrictedTestHost(th) {
+			return fmt.Errorf("%w: 测试地址不允许指向本机回环、私有内网或链路本地地址 (%s)", ErrInvalidProxyTestInput, th)
+		}
+		cleanHost := stripIPZone(strings.TrimRight(th, "."))
+		if net.ParseIP(cleanHost) == nil {
 			dnsCtx, dnsCancel := context.WithTimeout(ctx, 2*time.Second)
-			ips, lErr := net.DefaultResolver.LookupIPAddr(dnsCtx, strings.TrimRight(targetHost, "."))
+			ips, lErr := net.DefaultResolver.LookupIPAddr(dnsCtx, cleanHost)
 			dnsCancel()
 			if lErr == nil {
 				for _, ipAddr := range ips {
 					if isRestrictedTestIP(ipAddr.IP) {
-						return 0, 0, fmt.Errorf("%w: 测试地址 (%s) 解析到受限回环/内网地址 (%s)，禁止用于代理连通性测试", ErrInvalidProxyTestInput, targetHost, ipAddr.IP.String())
+						return fmt.Errorf("%w: 测试地址 (%s) 解析到受限回环/内网地址 (%s)，禁止用于代理连通性测试", ErrInvalidProxyTestInput, th, ipAddr.IP.String())
 					}
 				}
 			}
 		}
+		return nil
+	}
+
+	if err := validateTestTarget(parsedTarget); err != nil {
+		return 0, 0, err
 	}
 
 	if draft != nil {
@@ -395,12 +426,12 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 	resolvedProxy, _ := proxyFn(req)
 
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	// 直连测试（未走代理）时在拨号阶段二次校验真实目标 IP，彻底拦截 DNS 重绑定至回环/内网/云元数据地址（走本地代理时放行代理自身端口）
+	// 直连测试（未走代理）时在拨号阶段二次校验真实目标 IP（剥离 IPv6 %zone），彻底拦截 DNS 重绑定至回环/内网/云元数据地址
 	if !allowLoopback && resolvedProxy == nil {
 		dialer.Control = func(network, address string, c syscall.RawConn) error {
 			h, _, sErr := net.SplitHostPort(address)
 			if sErr == nil {
-				if ip := net.ParseIP(h); isRestrictedTestIP(ip) {
+				if ip := net.ParseIP(stripIPZone(h)); isRestrictedTestIP(ip) {
 					return fmt.Errorf("%w: 直连测试目标解析为受限回环/内网地址 (%s)，拒绝连接", ErrInvalidProxyTestInput, ip.String())
 				}
 			}
@@ -410,6 +441,15 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 
 	client := &http.Client{
 		Timeout: 10 * time.Second,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("代理测试重定向次数过多")
+			}
+			if err := validateTestTarget(r.URL); err != nil {
+				return err
+			}
+			return nil
+		},
 		Transport: &http.Transport{
 			Proxy:                 proxyFn,
 			DialContext:           dialer.DialContext,

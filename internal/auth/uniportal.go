@@ -404,7 +404,7 @@ func (a *UniportalAuth) GetSSOCookie() string {
 	return cookie
 }
 
-// GetStatus 返回脱敏登录状态
+// GetStatus 返回脱敏登录状态（LoggedIn 严格以短期有效 SSO 凭据为准，mtoken-only 状态由 HasMToken 单独表达）
 func (a *UniportalAuth) GetStatus() AuthStatus {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -412,7 +412,7 @@ func (a *UniportalAuth) GetStatus() AuthStatus {
 	tokenValid := a.ssoCookie != "" && (a.tokenExp.IsZero() || now.Before(a.tokenExp))
 	mtokenValid := a.mtoken != "" && (a.mtokenExp.IsZero() || now.Before(a.mtokenExp))
 	return AuthStatus{
-		LoggedIn:    tokenValid || mtokenValid,
+		LoggedIn:    tokenValid,
 		HasMToken:   mtokenValid,
 		HasSSOUUID:  a.ssoUUID != "" && tokenValid,
 		UserName:    a.userInfo.UserName,
@@ -422,6 +422,15 @@ func (a *UniportalAuth) GetStatus() AuthStatus {
 		DeviceID:    a.deviceID,
 		LoginURL:    buildLoginURL("zh", a.deviceID),
 	}
+}
+
+type tokenUserInfoDTO struct {
+	UID            string `json:"uid"`
+	UUID           string `json:"uuid"`
+	TenantPublicID string `json:"tenantPublicId"`
+	DisplayNameCn  string `json:"displayNameCn"`
+	DisplayNameEn  string `json:"displayNameEn"`
+	Email          string `json:"email"`
 }
 
 // tokenExchangeResp 对齐真实华为 OAuth2 token 响应：
@@ -440,14 +449,7 @@ type tokenExchangeResp struct {
 				HwssoUniportal string `json:"hwsso_uniportal"`
 				SUID           string `json:"suid"`
 			} `json:"token"`
-			UserInfo struct {
-				UID            string `json:"uid"`
-				UUID           string `json:"uuid"`
-				TenantPublicID string `json:"tenantPublicId"`
-				DisplayNameCn  string `json:"displayNameCn"`
-				DisplayNameEn  string `json:"displayNameEn"`
-				Email          string `json:"email"`
-			} `json:"userinfo"`
+			UserInfo *tokenUserInfoDTO `json:"userinfo"`
 		} `json:"token"`
 	} `json:"data"`
 }
@@ -665,6 +667,10 @@ func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefr
 	}
 
 	userInfo := parsed.Data.Token.UserInfo
+	if userInfo == nil {
+		logger.Warn("Uniportal Token 响应缺少 data.token.userinfo 对象，拒绝登录")
+		return fmt.Errorf("Token 响应中缺少 userinfo 用户信息")
+	}
 	uid := userInfo.UID
 	if uid == "" {
 		uid = t.UID

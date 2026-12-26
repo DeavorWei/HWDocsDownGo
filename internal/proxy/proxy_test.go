@@ -84,9 +84,12 @@ func TestProxyTestDraftGETBodyAndTLS(t *testing.T) {
 		"http://api.localhost:8088/",
 		"http://127.1/",
 		"http://0.0.0.0:8088/",
+		"http://0.1.2.3/",
 		"http://10.0.0.1/",
 		"http://192.168.1.1/",
 		"http://169.254.169.254/latest/meta-data/",
+		"http://198.18.0.1/",
+		"http://240.0.0.1/",
 	} {
 		if _, _, err := m.TestProxy(context.Background(), restrictedURL); err == nil || !strings.Contains(err.Error(), "回环") {
 			t.Fatalf("expected restricted testURL %q rejected, got %v", restrictedURL, err)

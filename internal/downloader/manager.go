@@ -38,6 +38,7 @@ type DownloadManager struct {
 	onExtractComplete func(dir string)
 	runners           map[string]*DownloadTaskRunner
 	queuedGen         map[string]uint64
+	pendingRequeue    map[string]bool
 	nextGen           uint64
 	taskQueue         chan queuedTask // 带代次令牌的 taskId 队列，防止暂停/软删后旧队列项重复触发
 	mu                sync.Mutex
@@ -64,9 +65,10 @@ func NewDownloadManager(repo *store.Repository, docCrawler *crawler.DocCrawler) 
 		docCrawler:  docCrawler,
 		rateLimiter: NewRateLimiter(cfg.RateLimitKBps),
 		cpuMonitor:  cpuMon,
-		runners:     make(map[string]*DownloadTaskRunner),
-		queuedGen:   make(map[string]uint64),
-		taskQueue:   make(chan queuedTask, 2000),
+		runners:        make(map[string]*DownloadTaskRunner),
+		queuedGen:      make(map[string]uint64),
+		pendingRequeue: make(map[string]bool),
+		taskQueue:      make(chan queuedTask, 2000),
 		maxWorkers:  maxWorkers,
 		stopChan:    make(chan struct{}),
 	}
@@ -193,6 +195,31 @@ func (dm *DownloadManager) AddTask(doc *store.Document) (*store.DownloadTask, er
 			dm.mu.Unlock()
 			return runner.task, nil
 		}
+		// 旧 runner 正在退出收尾：落盘为 Queued 并登记 pendingRequeue，待旧 runner 完全退场后再自动入队
+		task := &store.DownloadTask{
+			ID:              taskID,
+			DocNID:          doc.NID,
+			DocName:         doc.Name,
+			DocType:         doc.DocType,
+			FileName:        doc.FileName,
+			DownloadURL:     doc.DownloadURL,
+			SourceType:      ClassifyDownloadSource(doc.DownloadURL, doc.PartNo),
+			PlacePath:       doc.PlacePath,
+			TotalBytes:      doc.FileSizeBytes,
+			DownloadedBytes: 0,
+			Status:          int(StatusQueued),
+			Progress:        0,
+			SpeedKBps:       0,
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
+		}
+		if err := dm.repo.CreateDownloadTask(task); err != nil {
+			dm.mu.Unlock()
+			return nil, err
+		}
+		dm.pendingRequeue[taskID] = true
+		dm.mu.Unlock()
+		return task, nil
 	}
 
 	task := &store.DownloadTask{
@@ -249,15 +276,15 @@ func (dm *DownloadManager) BatchAddTasks(docs []store.Document) ([]*store.Downlo
 	return tasks, nil
 }
 
-// PauseTask 暂停任务并作废队列中尚未执行的旧代次令牌
+// PauseTask 暂停任务并作废队列中尚未执行的旧代次令牌；活跃 runner 仅触发 Cancel，由 executeTask 退出时清理，防止并发双跑
 func (dm *DownloadManager) PauseTask(taskID string) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 	delete(dm.queuedGen, taskID)
+	delete(dm.pendingRequeue, taskID)
 	if runner, exists := dm.runners[taskID]; exists {
 		runner.Cancel()
-		delete(dm.runners, taskID)
-		logger.Info("下载任务已暂停", zap.String("taskId", taskID))
+		logger.Info("下载任务已触发暂停", zap.String("taskId", taskID))
 	} else {
 		// 若任务尚未被 worker 取走，更新数据库状态为 Paused，防止陈旧队列项执行
 		if task, err := dm.repo.GetDownloadTaskByID(taskID); err == nil && task != nil && task.Status == int(StatusQueued) {
@@ -266,7 +293,7 @@ func (dm *DownloadManager) PauseTask(taskID string) {
 	}
 }
 
-// ResumeTask 继续任务
+// ResumeTask 继续任务（若旧 runner 正在退出收尾，则登记 pendingRequeue 待其退场后自动无缝重入队）
 func (dm *DownloadManager) ResumeTask(taskID string) error {
 	task, err := dm.repo.GetDownloadTaskByID(taskID)
 	if err != nil {
@@ -283,7 +310,14 @@ func (dm *DownloadManager) ResumeTask(taskID string) error {
 		return nil
 	}
 	if _, running := dm.runners[taskID]; running {
+		task.Status = int(StatusQueued)
+		if err := dm.repo.CreateDownloadTask(task); err != nil {
+			dm.mu.Unlock()
+			return err
+		}
+		dm.pendingRequeue[taskID] = true
 		dm.mu.Unlock()
+		logger.Info("旧下载协程正在退出，已登记待其退场后自动恢复排队", zap.String("taskId", taskID))
 		return nil
 	}
 	task.Status = int(StatusQueued)
@@ -556,7 +590,21 @@ func (dm *DownloadManager) executeTask(item queuedTask) {
 	if cur, ok := dm.runners[taskID]; ok && cur == runner {
 		delete(dm.runners, taskID)
 	}
+	var requeue *queuedTask
+	if dm.pendingRequeue[taskID] && !dm.isStopped() {
+		delete(dm.pendingRequeue, taskID)
+		if t, tErr := dm.repo.GetDownloadTaskByID(taskID); tErr == nil && t != nil && t.DeletedAtSoft == nil {
+			_ = dm.repo.UpdateDownloadTaskProgress(taskID, t.DownloadedBytes, t.TotalBytes, t.Progress, 0, int(StatusQueued), "")
+			dm.nextGen++
+			gen := dm.nextGen
+			dm.queuedGen[taskID] = gen
+			requeue = &queuedTask{id: taskID, gen: gen}
+		}
+	}
 	dm.mu.Unlock()
+	if requeue != nil {
+		dm.enqueueToken(*requeue)
+	}
 }
 
 // StopAll 优雅终止所有正在运行的下载任务
@@ -580,4 +628,5 @@ func (dm *DownloadManager) StopAll() {
 	}
 	dm.runners = make(map[string]*DownloadTaskRunner)
 	dm.queuedGen = make(map[string]uint64)
+	dm.pendingRequeue = make(map[string]bool)
 }

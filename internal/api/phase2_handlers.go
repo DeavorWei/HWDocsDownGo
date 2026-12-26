@@ -334,13 +334,16 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 		// 清理已被自动入队的旧暂存条目，并将入队失败的合法条目保留至暂存表供重试
 		if len(enqueuedIDs) > 0 {
 			if _, dErr := h.repo.DeleteOfflineQueueItems(enqueuedIDs); dErr != nil {
-				logger.Warn("清理已自动入队的暂存离线条目失败", zap.Error(dErr))
+				fail(c, 500, "已入队部分任务但清理旧暂存条目失败: "+dErr.Error())
+				return
 			}
 		}
 		if len(fallbackStage) > 0 {
-			if sErr := h.repo.SaveOfflineQueueItems(fallbackStage); sErr == nil {
-				staged = len(fallbackStage)
+			if sErr := h.repo.SaveOfflineQueueItems(fallbackStage); sErr != nil {
+				fail(c, 500, "保存未入队暂存条目失败: "+sErr.Error())
+				return
 			}
+			staged = len(fallbackStage)
 		}
 	} else if len(validItems) > 0 {
 		if err := h.repo.SaveOfflineQueueItems(validItems); err != nil {

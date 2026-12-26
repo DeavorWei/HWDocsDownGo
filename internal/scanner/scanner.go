@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"hwdocsdown/internal/config"
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
 	"hwdocsdown/internal/version"
@@ -262,16 +263,42 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		return nil, err
 	}
 
-	// 3. 全量状态同步（匹配到的打标 1，本地未匹配到/已被删除的重置为 0）
-	if err := s.repo.SyncDownloadedDocs(matchedMap); err != nil {
-		logger.Error("同步本地文档下载状态失败", zap.Error(err))
-	} else {
-		logger.Info("同步本地文档下载状态成功", zap.Int("matchedDocs", len(matchedMap)))
+	// 判断当前扫描路径是否为全局 DownloadDir 的严格子目录：若是子目录，仅增量更新，绝不误清其他目录下的已下载/文档库状态
+	isSubtreeScan := false
+	if rootDir := strings.TrimSpace(config.GetConfig().DownloadDir); rootDir != "" {
+		absRoot, err1 := filepath.Abs(filepath.Clean(rootDir))
+		absScan, err2 := filepath.Abs(filepath.Clean(dirPath))
+		if err1 == nil && err2 == nil {
+			if rel, rErr := filepath.Rel(absRoot, absScan); rErr == nil && rel != "." && rel != "" && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+				isSubtreeScan = true
+			}
+		}
 	}
 
-	// 4. 同步解析出的本地 .hdx/.hwics 文档库档案
-	if err := s.repo.SyncLocalLibraries(parsedLibs); err != nil {
-		logger.Error("同步本地文档库档案失败", zap.Error(err))
+	if isSubtreeScan {
+		if len(matchedMap) > 0 {
+			_ = s.repo.BatchUpdateDocsDownloaded(matchedMap)
+		}
+		for i := range parsedLibs {
+			_ = s.repo.UpsertLocalLibrary(&parsedLibs[i])
+		}
+		logger.Info("子目录增量扫描同步完成（保留其他目录既有状态）",
+			zap.String("dirPath", dirPath),
+			zap.Int("matchedDocs", len(matchedMap)),
+			zap.Int("parsedLibs", len(parsedLibs)),
+		)
+	} else {
+		// 3. 全量状态同步（匹配到的打标 1，本地未匹配到/已被删除的重置为 0）
+		if err := s.repo.SyncDownloadedDocs(matchedMap); err != nil {
+			logger.Error("同步本地文档下载状态失败", zap.Error(err))
+		} else {
+			logger.Info("同步本地文档下载状态成功", zap.Int("matchedDocs", len(matchedMap)))
+		}
+
+		// 4. 同步解析出的本地 .hdx/.hwics 文档库档案
+		if err := s.repo.SyncLocalLibraries(parsedLibs); err != nil {
+			logger.Error("同步本地文档库档案失败", zap.Error(err))
+		}
 	}
 
 	logger.Info("本地下载目录扫描完成",
@@ -322,7 +349,7 @@ func IsCorruptedOrAuthHtmlFile(filePath string) (bool, string) {
 		return true, "文件大小为 0 字节"
 	}
 	ext := strings.ToLower(filepath.Ext(filePath))
-	// 对于 zip, hdx, chm, pdf, docx, 7z 等非 html 格式，若大小较小且内容是 HTML 则为重定向假文件
+	// 对于 zip, hdx, hwics, chm, pdf, docx, 7z 等非 html 格式，若大小较小且内容是 HTML 则为重定向假文件
 	if ext != ".html" && ext != ".htm" {
 		if fi.Size() < 500*1024 { // 小于 500KB 嗅探文件头
 			f, err := os.Open(filePath)
@@ -333,12 +360,17 @@ func IsCorruptedOrAuthHtmlFile(filePath string) (bool, string) {
 			buf := make([]byte, 512)
 			n, _ := f.Read(buf)
 			if n > 0 {
+				// 合法 ZIP 魔数（PK\x03\x04 / PK\x05\x06）绝不误判为 HTML 登录页（防止内部条目名含 login.html 误杀）
+				if (ext == ".zip" || ext == ".hdx" || ext == ".hwics") && n >= 4 &&
+					buf[0] == 'P' && buf[1] == 'K' && (buf[2] == 0x03 || buf[2] == 0x05) {
+					return false, ""
+				}
 				content := strings.ToLower(string(buf[:n]))
 				if strings.Contains(content, "<!doctype html") ||
 					strings.Contains(content, "<html") ||
-					strings.Contains(content, "uniportal") ||
-					strings.Contains(content, "login") ||
-					strings.Contains(content, "<head>") {
+					strings.Contains(content, "<head>") ||
+					strings.Contains(content, "<title>") ||
+					strings.Contains(content, "uniportal") {
 					return true, "文件内容为 HTML 登录或重定向网页"
 				}
 			}

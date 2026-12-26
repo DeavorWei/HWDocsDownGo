@@ -707,15 +707,15 @@ func (h *ServerHandler) OpenFolder(c *gin.Context) {
 	}
 	targetPath = filepath.Clean(targetPath)
 
-	// 安全收敛：仅允许打开下载目录或数据根目录内的路径
+	// 安全收敛：仅允许打开下载目录或数据根目录内的路径（复用 Win32 尾随空格/点号与符号链接严格防逃逸校验）
 	if cfg.DownloadDir != "" {
-		allowedBases := []string{filepath.Clean(cfg.DownloadDir)}
+		allowedBases := []string{cfg.DownloadDir}
 		if cfg.DBPath != "" {
-			allowedBases = append(allowedBases, filepath.Clean(filepath.Dir(cfg.DBPath)))
+			allowedBases = append(allowedBases, filepath.Dir(cfg.DBPath))
 		}
 		allowed := false
 		for _, base := range allowedBases {
-			if rel, rErr := filepath.Rel(base, targetPath); rErr == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			if isPathConfinedToBase(base, targetPath) {
 				allowed = true
 				break
 			}

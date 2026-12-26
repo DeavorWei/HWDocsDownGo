@@ -140,10 +140,13 @@ func (c *OfflineQueueClient) FetchCount(ctx context.Context) (int, error) {
 	}
 }
 
-// FetchList 拉取云端离线下载任务明细列表
+// FetchList 拉取云端离线下载任务明细列表（对齐 ICSLite：size <= 0 直接返回空列表，上限 1500）
 func (c *OfflineQueueClient) FetchList(ctx context.Context, size int) ([]TaskDTO, error) {
 	if size <= 0 {
-		size = 50
+		return []TaskDTO{}, nil
+	}
+	if size > 1500 {
+		size = 1500
 	}
 	fullURL := fmt.Sprintf("%s%s?size=%d", c.baseURL, offlineQueueListPath, size)
 	body, err := c.httpClient.DoRequestWithHeaders(ctx, "GET", fullURL, nil, "https://support.huawei.com/", map[string]string{

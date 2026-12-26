@@ -28,6 +28,7 @@ type ChunkState struct {
 	SHA256     string      `json:"sha256,omitempty"`
 	Chunks     []ChunkInfo `json:"chunks"`
 	mu         sync.Mutex
+	saveMu     sync.Mutex
 }
 
 // ChunkInfoPath 返回临时文件对应的 .info 状态文件路径
@@ -133,8 +134,11 @@ func (s *ChunkState) AllChunksComplete() bool {
 	return true
 }
 
-// SaveAtomic 原子写入 .info.tmp 后 Rename 为 .info，避免断电/崩溃损毁续传指针
+// SaveAtomic 串行化并原子写入 .info.tmp 后 Rename 为 .info，避免并发分片落盘与 2s 定时器竞争同一临时文件
 func (s *ChunkState) SaveAtomic(tempPath string) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
 	data, err := json.Marshal(s)
 	s.mu.Unlock()

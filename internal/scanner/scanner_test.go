@@ -229,4 +229,19 @@ func TestLocalScanner_DoesNotDeleteUserFilesAndPersistsHWICSMeta(t *testing.T) {
 	if len(libs2) != 1 || libs2[0].UpgradeType != "1" || libs2[0].ProductVersionID != "PV100" {
 		t.Fatalf("expected re-scan upsert to update UpgradeType=1 and ProductVersionID=PV100, got %+v", libs2)
 	}
+
+	// 验证小型合法 .hdx 内含 login.html 条目时，因具备 ZIP 魔数 PK\x03\x04 绝不被误判为 HTML 登录页
+	loginZipPath := filepath.Join(tempDir, "valid_with_login.hdx")
+	f3, err := os.Create(loginZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw3 := zip.NewWriter(f3)
+	wLogin, _ := zw3.Create("resources/login.html")
+	_, _ = wLogin.Write([]byte("<html><body>docs about login</body></html>"))
+	_ = zw3.Close()
+	_ = f3.Close()
+	if isBad, reason := IsCorruptedOrAuthHtmlFile(loginZipPath); isBad {
+		t.Fatalf("valid ZIP .hdx containing login.html must NOT be flagged as corrupted HTML: %s", reason)
+	}
 }

@@ -334,8 +334,19 @@ func ExtractZipExpectFile(zipPath, targetDir, expectPath string) (string, error)
 	if want == "" {
 		return "", fmt.Errorf("expectPath 不能为空")
 	}
+	fi, err := os.Stat(zipPath)
+	if err != nil {
+		return "", fmt.Errorf("待解压文件不存在: %w", err)
+	}
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		return "", fmt.Errorf("创建目标目录失败: %w", err)
+	}
+	// 对齐 ICSLite unMatchDiskFree：解压前先校验目标磁盘可用空间 >= 4x 压缩包体积
+	if freeBytes, dErr := GetDiskFreeBytes(targetDir); dErr == nil && freeBytes > 0 {
+		need := uint64(fi.Size()) * 4
+		if freeBytes < need {
+			return "", fmt.Errorf("磁盘剩余空间不足（需至少 %d MB，当前可用 %d MB）", need/(1024*1024), freeBytes/(1024*1024))
+		}
 	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {

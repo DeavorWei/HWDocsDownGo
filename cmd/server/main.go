@@ -179,7 +179,11 @@ func main() {
 	localScanner := scanner.NewLocalScanner(repo)
 	downManager.SetOnExtractComplete(func(dir string) {
 		logger.SafeGo("post-extract-scan", func() {
-			_, _ = localScanner.ScanDirectory(dir)
+			scanRoot := config.GetConfig().DownloadDir
+			if scanRoot == "" {
+				scanRoot = dir
+			}
+			_, _ = localScanner.ScanDirectory(scanRoot)
 		})
 	})
 
