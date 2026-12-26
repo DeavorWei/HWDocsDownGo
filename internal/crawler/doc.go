@@ -76,7 +76,7 @@ func (d *DocCrawler) FetchDocFileInfoWithContext(ctx context.Context, nid string
 	}
 
 	if len(resp.Data.MainDocs) == 0 {
-		logger.Warn("未返回文档下载直链", zap.String("nid", nid))
+		logger.Warn("未返回文档下载直链", zap.String("nid", nid), zap.String("responseCode", resp.Code))
 		return nil, fmt.Errorf("未找到文档下载直链 (nid: %s)", nid)
 	}
 
@@ -215,7 +215,13 @@ func ParseDocItemFromJSON(item map[string]interface{}, productID, productName, p
 	if fv != nil {
 		if entityStr, ok := fv["contentEntityListStr"].(string); ok && entityStr != "" {
 			var entities []map[string]interface{}
-			if err := json.Unmarshal([]byte(entityStr), &entities); err == nil && len(entities) > 0 {
+			if err := json.Unmarshal([]byte(entityStr), &entities); err != nil {
+				logger.Debug("解析文档内容实体列表 JSON 失败",
+					zap.String("productId", productID),
+					zap.String("nid", nid),
+					zap.Error(err),
+				)
+			} else if len(entities) > 0 {
 				if fn, ok := entities[0]["fileName"].(string); ok {
 					fileName = fn
 				}
@@ -337,13 +343,29 @@ func (d *DocCrawler) FetchDocsByProductWithContext(ctx context.Context, product 
 		"versionId":        "",
 		"offeringName":     product.Name,
 	}
-	bodyBytes, _ := json.Marshal(reqPayload)
+	bodyBytes, err := json.Marshal(reqPayload)
+	if err != nil {
+		logger.Error(FormatWorkerMsg(workerTag, "编码产品文档列表请求参数失败"),
+			append([]zap.Field{
+				zap.String("product", product.Name),
+				zap.String("pid", product.ID),
+				zap.Error(err),
+			}, WorkerZapFields(workerID)...)...,
+		)
+	}
 
 	// 1. 请求 second-item 核心文档树接口
 	apiURL := "https://support.huawei.com/supportgateway/supproductservice/v1/enterprise/aggregation/doc/second-item"
 	respBytes, err := d.client.DoRequest(ctx, "POST", apiURL, bodyBytes, referer)
 	if err != nil {
 		// 若 second-item 失败，再尝试 eos 接口
+		logger.Warn(FormatWorkerMsg(workerTag, "second-item 文档列表请求失败，回退 eos 接口"),
+			append([]zap.Field{
+				zap.String("product", product.Name),
+				zap.String("pid", product.ID),
+				zap.Error(err),
+			}, WorkerZapFields(workerID)...)...,
+		)
 		apiURL2 := "https://support.huawei.com/supportgateway/supproductservice/v1/enterprise/aggregation/doc/eos"
 		respBytes, err = d.client.DoRequest(ctx, "POST", apiURL2, bodyBytes, referer)
 		if err != nil {
@@ -447,11 +469,29 @@ func (d *DocCrawler) FetchDocsByProductWithContext(ctx context.Context, product 
 
 	// 4. 批量入库
 	if len(docs) > 0 {
-		d.repo.UpsertDocuments(docs)
-		logger.Debug(FormatWorkerMsg(workerTag, "成功解析分类标签、识别新旧版本并入库产品文档"),
+		if err := d.repo.UpsertDocuments(docs); err != nil {
+			logger.Error(FormatWorkerMsg(workerTag, "产品文档入库失败"),
+				append([]zap.Field{
+					zap.String("product", product.Name),
+					zap.String("pid", product.ID),
+					zap.Int("docCount", len(docs)),
+					zap.Error(err),
+				}, WorkerZapFields(workerID)...)...,
+			)
+		} else {
+			logger.Debug(FormatWorkerMsg(workerTag, "成功解析分类标签、识别新旧版本并入库产品文档"),
+				append([]zap.Field{
+					zap.String("product", product.Name),
+					zap.Int("docCount", len(docs)),
+				}, WorkerZapFields(workerID)...)...,
+			)
+		}
+	} else {
+		logger.Debug(FormatWorkerMsg(workerTag, "产品文档列表未解析到任何文档"),
 			append([]zap.Field{
 				zap.String("product", product.Name),
-				zap.Int("docCount", len(docs)),
+				zap.String("pid", product.ID),
+				zap.String("responseCode", resp.Code),
 			}, WorkerZapFields(workerID)...)...,
 		)
 	}

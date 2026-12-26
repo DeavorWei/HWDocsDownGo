@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,24 +95,36 @@ func (m *Manager) Load() {
 	if m.repo == nil {
 		return
 	}
-	mode := strings.ToLower(strings.TrimSpace(m.repo.GetSetting(settingProxyMode, ModeSystem)))
+	rawMode := strings.ToLower(strings.TrimSpace(m.repo.GetSetting(settingProxyMode, ModeSystem)))
+	mode := rawMode
 	if mode != ModeNone && mode != ModeSystem && mode != ModeManual {
 		mode = ModeSystem
+		if rawMode != "" {
+			logger.Warn("代理配置中的模式无效，已回退为系统代理",
+				zap.String("storedMode", rawMode),
+				zap.String("fallbackMode", mode),
+			)
+		}
 	}
 	pass := m.repo.GetSetting(settingProxyPass, "")
 	if dec, err := auth.DecryptSecret(pass); err == nil {
 		pass = dec
+	} else if pass != "" {
+		// 解密失败时仍沿用原始存储值（保持既有行为），但必须留下诊断记录，避免代理认证失败无从排查
+		logger.Warn("代理密码解密失败，已沿用原始存储值（代理认证可能失败）", zap.Error(err))
 	}
+	proxyURL := strings.TrimSpace(m.repo.GetSetting(settingProxyURL, ""))
+	user := strings.TrimSpace(m.repo.GetSetting(settingProxyUser, ""))
 	m.mu.Lock()
 	m.mode = mode
-	m.url = strings.TrimSpace(m.repo.GetSetting(settingProxyURL, ""))
-	m.user = strings.TrimSpace(m.repo.GetSetting(settingProxyUser, ""))
+	m.url = proxyURL
+	m.user = user
 	m.pass = pass
 	m.mu.Unlock()
 	logger.Debug("代理配置已从数据库加载",
 		zap.String("mode", mode),
-		zap.String("url", m.url),
-		zap.Bool("hasUser", m.user != ""),
+		zap.String("url", redactProxyURLForLog(proxyURL)),
+		zap.Bool("hasUser", user != ""),
 		zap.Bool("hasPassword", pass != ""),
 	)
 }
@@ -146,15 +159,54 @@ func normalizeManualProxyURL(raw string) (string, error) {
 	return raw, nil
 }
 
+var logURLPattern = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
+
+// redactProxyURLForLog 返回可安全写入日志的 URL：移除 userinfo、查询串与片段，
+// 避免代理密码、Token 或文档下载签名参数落盘；无法解析时返回安全占位。
+func redactProxyURLForLog(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+// sanitizeURLsForLog 将错误文本中的 URL 同样脱敏，避免 net/http 错误携带原始代理地址或签名查询串。
+func sanitizeURLsForLog(text string) string {
+	return logURLPattern.ReplaceAllStringFunc(text, func(match string) string {
+		u, err := url.Parse(match)
+		if err != nil || u.Host == "" {
+			return "<redacted-url>"
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
+	})
+}
+
 func (m *Manager) Update(mode, proxyURL, user, password string, keepExistingPass bool) error {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode != ModeNone && mode != ModeSystem && mode != ModeManual {
+		logger.Warn("拒绝更新代理配置：不支持的代理模式", zap.String("mode", mode))
 		return fmt.Errorf("不支持的代理模式: %s", mode)
 	}
 	var err error
 	if mode == ModeManual {
+		rawProxyURL := proxyURL
 		proxyURL, err = normalizeManualProxyURL(proxyURL)
 		if err != nil {
+			logger.Warn("拒绝更新代理配置：代理地址格式无效",
+				zap.String("mode", mode),
+				zap.String("url", redactProxyURLForLog(rawProxyURL)),
+			)
 			return err
 		}
 	} else {
@@ -172,22 +224,28 @@ func (m *Manager) Update(mode, proxyURL, user, password string, keepExistingPass
 	m.mu.Unlock()
 
 	if m.repo != nil {
-		_ = m.repo.SetSetting(settingProxyMode, mode)
-		_ = m.repo.SetSetting(settingProxyURL, proxyURL)
-		_ = m.repo.SetSetting(settingProxyUser, strings.TrimSpace(user))
+		persistSetting := func(key, value string) {
+			if sErr := m.repo.SetSetting(key, value); sErr != nil {
+				// 不记录 value，避免代理密码等敏感值进入日志
+				logger.Error("保存代理配置失败", zap.String("setting", key), zap.Error(sErr))
+			}
+		}
+		persistSetting(settingProxyMode, mode)
+		persistSetting(settingProxyURL, proxyURL)
+		persistSetting(settingProxyUser, strings.TrimSpace(user))
 		if finalPass != "" {
 			if enc, err := auth.EncryptSecret(finalPass); err == nil {
-				_ = m.repo.SetSetting(settingProxyPass, enc)
+				persistSetting(settingProxyPass, enc)
 			} else {
 				logger.Error("加密代理密码失败，拒绝明文落盘", zap.Error(err))
 			}
 		} else {
-			_ = m.repo.SetSetting(settingProxyPass, "")
+			persistSetting(settingProxyPass, "")
 		}
 	}
 	logger.Info("代理配置已更新",
 		zap.String("mode", mode),
-		zap.String("url", proxyURL),
+		zap.String("url", redactProxyURLForLog(proxyURL)),
 		zap.Bool("hasUser", strings.TrimSpace(user) != ""),
 		zap.Bool("hasPassword", finalPass != ""),
 	)
@@ -352,8 +410,10 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 	if testURL == "" {
 		testURL = "https://support.huawei.com/"
 	}
+	logTestURL := redactProxyURLForLog(testURL)
 	parsedTarget, err := url.Parse(testURL)
 	if err != nil || (parsedTarget.Scheme != "http" && parsedTarget.Scheme != "https") || parsedTarget.Host == "" {
+		logger.Warn("拒绝代理连通性测试：测试地址无效", zap.String("testUrl", logTestURL))
 		return 0, 0, fmt.Errorf("%w: 无效的测试地址: %q（仅允许 http/https URL）", ErrInvalidProxyTestInput, testURL)
 	}
 
@@ -391,6 +451,10 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 	}
 
 	if err := validateTestTarget(parsedTarget); err != nil {
+		logger.Warn("代理连通性测试目标未通过安全校验",
+			zap.String("testUrl", logTestURL),
+			zap.String("error", sanitizeURLsForLog(err.Error())),
+		)
 		return 0, 0, err
 	}
 
@@ -400,12 +464,18 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 			mode = ModeSystem
 		}
 		if mode != ModeNone && mode != ModeSystem && mode != ModeManual {
+			logger.Warn("拒绝代理连通性测试：不支持的代理模式", zap.String("mode", draft.Mode))
 			return 0, 0, fmt.Errorf("%w: 不支持的代理模式: %s", ErrInvalidProxyTestInput, draft.Mode)
 		}
 		rawURL = strings.TrimSpace(draft.URL)
 		if mode == ModeManual {
+			rawInputURL := rawURL
 			rawURL, err = normalizeManualProxyURL(rawURL)
 			if err != nil {
+				logger.Warn("拒绝代理连通性测试：代理地址格式无效",
+					zap.String("mode", mode),
+					zap.String("proxyUrl", redactProxyURLForLog(rawInputURL)),
+				)
 				return 0, 0, fmt.Errorf("%w: %v", ErrInvalidProxyTestInput, err)
 			}
 		}
@@ -421,9 +491,21 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
 	if err != nil {
+		logger.Warn("构造代理连通性测试请求失败",
+			zap.String("testUrl", logTestURL),
+			zap.String("error", sanitizeURLsForLog(err.Error())),
+		)
 		return 0, 0, fmt.Errorf("%w: %v", ErrInvalidProxyTestInput, err)
 	}
-	resolvedProxy, _ := proxyFn(req)
+	resolvedProxy, resolveErr := proxyFn(req)
+	if resolveErr != nil {
+		logger.Warn("解析代理地址失败，测试请求可能无法发出",
+			zap.String("testUrl", logTestURL),
+			zap.String("mode", mode),
+			zap.String("proxyUrl", redactProxyURLForLog(rawURL)),
+			zap.String("error", sanitizeURLsForLog(resolveErr.Error())),
+		)
+	}
 
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	// 直连测试（未走代理）时在拨号阶段二次校验真实目标 IP（剥离 IPv6 %zone），彻底拦截 DNS 重绑定至回环/内网/云元数据地址
@@ -461,24 +543,58 @@ func (m *Manager) TestProxyWithConfig(ctx context.Context, draft *ProxyConfig, k
 		},
 	}
 
-	logger.Info("开始测试代理连通性", zap.String("testUrl", testURL), zap.String("mode", mode), zap.Bool("isDraft", draft != nil))
+	proxyHost := ""
+	if resolvedProxy != nil {
+		proxyHost = resolvedProxy.Host
+	}
+	logger.Info("开始测试代理连通性",
+		zap.String("testUrl", logTestURL),
+		zap.String("mode", mode),
+		zap.Bool("isDraft", draft != nil),
+		zap.Bool("viaProxy", resolvedProxy != nil),
+		zap.String("proxyHost", proxyHost),
+	)
 	start := time.Now()
 	resp, err := client.Do(req)
 	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
-		logger.Warn("代理连通性测试失败", zap.String("testUrl", testURL), zap.Int64("latencyMs", latencyMs), zap.Error(err))
+		logger.Warn("代理连通性测试失败",
+			zap.String("testUrl", logTestURL),
+			zap.String("mode", mode),
+			zap.Bool("viaProxy", resolvedProxy != nil),
+			zap.Int64("latencyMs", latencyMs),
+			zap.String("error", sanitizeURLsForLog(err.Error())),
+		)
 		return 0, latencyMs, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		logger.Warn("代理连通性测试失败：响应状态码非 2xx",
+			zap.String("testUrl", logTestURL),
+			zap.String("mode", mode),
+			zap.Int("status", resp.StatusCode),
+			zap.Int64("latencyMs", latencyMs),
+		)
 		return resp.StatusCode, latencyMs, fmt.Errorf("代理连通性测试返回非 2xx 状态码: HTTP %d", resp.StatusCode)
 	}
 	probeBuf := make([]byte, 1)
 	n, rErr := resp.Body.Read(probeBuf)
 	if n == 0 && (rErr == io.EOF || rErr != nil) {
+		logger.Warn("代理连通性测试失败：响应体为空",
+			zap.String("testUrl", logTestURL),
+			zap.String("mode", mode),
+			zap.Int("status", resp.StatusCode),
+			zap.Int64("latencyMs", latencyMs),
+			zap.String("error", sanitizeURLsForLog(fmt.Sprint(rErr))),
+		)
 		return resp.StatusCode, latencyMs, fmt.Errorf("代理连通性测试返回空响应体 (HTTP %d)", resp.StatusCode)
 	}
-	logger.Info("代理连通性测试成功", zap.String("testUrl", testURL), zap.Int("status", resp.StatusCode), zap.Int64("latencyMs", latencyMs))
+	logger.Info("代理连通性测试成功",
+		zap.String("testUrl", logTestURL),
+		zap.String("mode", mode),
+		zap.Int("status", resp.StatusCode),
+		zap.Int64("latencyMs", latencyMs),
+	)
 	return resp.StatusCode, latencyMs, nil
 }

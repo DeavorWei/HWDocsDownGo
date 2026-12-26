@@ -38,6 +38,8 @@
   - 支持文档收藏与后台定时巡检（6h 升级检测、12h 下线巡检、6h 收藏更新、24h SQLite `VACUUM INTO` 热备份保留近 5 份与 CRL 刷新）；
   - 内置有界 LRU 16 句柄离线阅读器（防路径穿越 + CSP 沙箱头）与双版本 TOC 目录 Diff 对比。
 - 📊 **Uber Zap 高性能日志架构**：
+  - **日志分级**：`debug`（详细过程，默认不输出）/ `info`（生命周期与关键状态）/ `warn`（可恢复异常、降级与安全拒绝）/ `error`（操作失败，文件日志附调用栈）；可通过 `--debug` 或系统设置动态切换；
+  - **敏感信息脱敏**：下载直链、代理地址、API 查询串等按脱敏后记录；禁止记录 Cookie / Token / 密码 / 私钥等原始凭据；
   - **彩色控制台输出**：终端日志清晰分级，关键指标与 HTTP 标头一目了然；
   - **日志滚动归档**：自动持久化存储于 `HWDDGoData/logs/`，支持启动转储与滚动清理；
   - **WebSocket 实时推流**：Web 页面控制台实时接收推流日志与任务进度。
@@ -59,7 +61,7 @@ HWDocsDownGo/
 │   ├── hwdocs.db               # SQLite 本地数据库 (存储全量分类与文档元数据)
 │   ├── Downloads/              # 文档默认下载保存目录
 │   └── logs/                   # Zap 滚动日志归档目录
-│       └── hwdocsdown.log      # 系统运行日志
+│       └── log.log             # 当前运行日志（启动时旧日志转储为 日期时间.log）
 ├── cmd/server/                 # 服务启动入口
 ├── internal/                   # 核心业务模块 (api, auth, browserdl, config, crawler, downloader, houp, logger, proxy, reader, scanner, schedule, store, verify, version)
 ├── web/                        # 前端 SPA 页面与静态资源

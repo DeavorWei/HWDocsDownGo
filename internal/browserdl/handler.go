@@ -32,8 +32,10 @@ type ConfigProvider struct {
 
 // wsClient 表示一条已建立的浏览器接管连接；每条连接串行写，避免 gorilla/websocket 并发写 panic。
 type wsClient struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	conn       *websocket.Conn
+	writeMu    sync.Mutex
+	remoteAddr string
+	origin     string
 }
 
 func (c *wsClient) writeText(payload []byte) error {
@@ -72,7 +74,10 @@ func NewHandler(enqueuer TaskEnqueuer, cfg ConfigProvider) *Handler {
 			}
 			ok := IsAllowedOrigin(r.Header.Get("Origin"), custom)
 			if !ok {
-				logger.Warn("拒绝未授权 Origin 的浏览器接管 WS 连接", zap.String("origin", r.Header.Get("Origin")))
+				logger.Warn("拒绝未授权 Origin 的浏览器接管 WS 连接",
+					zap.String("origin", clipForLog(r.Header.Get("Origin"), 256)),
+					zap.String("remoteAddr", r.RemoteAddr),
+				)
 			}
 			return ok
 		},
@@ -134,7 +139,12 @@ func (h *Handler) broadcastResponse(resp WSResponse) {
 
 	for _, c := range clients {
 		if err := c.writeText(payload); err != nil {
-			logger.Debug("浏览器接管 WS 广播失败，移除失效连接", zap.Error(err))
+			logger.Warn("浏览器接管 WS 广播写入失败，移除失效连接",
+				zap.String("remoteAddr", c.remoteAddr),
+				zap.String("origin", c.origin),
+				zap.Int("payloadBytes", len(payload)),
+				zap.Error(err),
+			)
 			h.removeClient(c)
 			_ = c.conn.Close()
 		}
@@ -145,13 +155,18 @@ func (h *Handler) broadcastResponse(resp WSResponse) {
 func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		logger.Warn("浏览器接管 WS 握手升级失败", zap.String("origin", r.Header.Get("Origin")), zap.Error(err))
+		logger.Warn("浏览器接管 WS 握手升级失败",
+			zap.String("origin", clipForLog(r.Header.Get("Origin"), 256)),
+			zap.String("remoteAddr", r.RemoteAddr),
+			zap.Error(err),
+		)
 		return
 	}
 	conn.SetReadLimit(MaxWSMessageSize)
-	client := &wsClient{conn: conn}
+	origin := clipForLog(r.Header.Get("Origin"), 256)
+	client := &wsClient{conn: conn, remoteAddr: r.RemoteAddr, origin: origin}
 	h.addClient(client)
-	logger.Info("浏览器下载接管 WS 已建立连接", zap.String("origin", r.Header.Get("Origin")), zap.String("remoteAddr", r.RemoteAddr))
+	logger.Info("浏览器下载接管 WS 已建立连接", zap.String("origin", origin), zap.String("remoteAddr", r.RemoteAddr))
 	defer func() {
 		h.removeClient(client)
 		_ = conn.Close()
@@ -161,6 +176,15 @@ func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		_, msgBytes, err := conn.ReadMessage()
 		if err != nil {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) {
+				logger.Warn("浏览器下载接管 WS 连接异常断开",
+					zap.String("origin", origin),
+					zap.String("remoteAddr", r.RemoteAddr),
+					zap.Error(err),
+				)
+			} else {
+				logger.Debug("浏览器下载接管 WS 读循环结束", zap.String("remoteAddr", r.RemoteAddr), zap.Error(err))
+			}
 			break
 		}
 		resp := h.DispatchMessage(msgBytes)
@@ -173,10 +197,10 @@ func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) DispatchMessage(raw []byte) WSResponse {
 	var msg WSMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
-		logger.Warn("收到非法浏览器接管 WS JSON 报文", zap.Error(err))
+		logger.Warn("收到非法浏览器接管 WS JSON 报文", zap.Int("rawBytes", len(raw)), zap.Error(err))
 		return WSResponse{Type: "Service", Message: "400"}
 	}
-	logger.Debug("处理浏览器接管 WS 消息", zap.String("type", msg.Type), zap.Int("rawBytes", len(raw)))
+	logger.Debug("处理浏览器接管 WS 消息", zap.String("type", clipForLog(msg.Type, 128)), zap.Int("rawBytes", len(raw)))
 
 	switch msg.Type {
 	case MsgSupportVersion, MsgSupportHOUPVersion, MsgSupportNCEEasyGetVer, MsgICSLiteCommonVersion:
@@ -199,6 +223,10 @@ func (h *Handler) DispatchMessage(raw []byte) WSResponse {
 		return WSResponse{Type: msg.Type, Message: h.downloadTasksMessage(msg)}
 
 	default:
+		logger.Warn("收到未知类型的浏览器接管 WS 消息，返回 404",
+			zap.String("type", clipForLog(msg.Type, 128)),
+			zap.Int("rawBytes", len(raw)),
+		)
 		return WSResponse{Type: "Service", Message: "404"}
 	}
 }
@@ -220,6 +248,7 @@ func (h *Handler) newDirMessage() string {
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
+		logger.Warn("序列化浏览器接管新目录信息失败", zap.Error(err))
 		return "{}"
 	}
 	return string(b)
@@ -280,22 +309,37 @@ func (h *Handler) isDuplicateURL(rawURL string) bool {
 
 // downloadTasksMessage 解析任务数组、规范化字段、校验来源并逐个入队。
 func (h *Handler) downloadTasksMessage(msg WSMessage) string {
+	start := time.Now()
 	tasks, parseOK := extractTasks(msg)
 	if !parseOK {
+		logger.Warn("浏览器接管下载批次解析失败，任务未入队",
+			zap.String("msgType", msg.Type),
+			zap.Int("messageBytes", len(msg.Message)),
+		)
 		return "false"
 	}
 	baseDir := h.getRootDir()
+	if h.enqueuer == nil && len(tasks) > 0 {
+		logger.Error("浏览器下载接管任务入队器未初始化，本批次任务将被丢弃",
+			zap.String("msgType", msg.Type),
+			zap.Int("incoming", len(tasks)),
+		)
+	}
 	enqueued := 0
+	rejected := 0
+	enqueueFailed := 0
 	for _, t := range tasks {
 		t.FileName = html.UnescapeString(t.FileName)
 		t.DownloadURL = normalizeDownloadURL(t.DownloadURL)
 		if !isAllowedOrPartNoDownloadURL(t.DownloadURL) {
+			rejected++
 			logger.Warn("拒绝浏览器接管下载任务：非华为白名单或 partNo 直链",
-				zap.String("fileName", t.FileName), zap.String("downloadUrl", t.DownloadURL))
+				zap.String("fileName", t.FileName), zap.String("downloadUrl", redactURLForLog(t.DownloadURL)))
 			continue
 		}
 		safeSub, err := SanitizeOfferingDir(t.OfferingDir)
 		if err != nil {
+			rejected++
 			logger.Warn("拒绝浏览器接管下载任务：非法 offeringDir",
 				zap.String("fileName", t.FileName), zap.String("offeringDir", t.OfferingDir), zap.Error(err))
 			continue
@@ -312,8 +356,9 @@ func (h *Handler) downloadTasksMessage(msg WSMessage) string {
 			continue
 		}
 		if _, err := h.enqueuer.EnqueueBrowserTask(t); err != nil {
+			enqueueFailed++
 			logger.Warn("浏览器接管下载任务入队失败",
-				zap.String("fileName", t.FileName), zap.String("downloadUrl", t.DownloadURL), zap.Error(err))
+				zap.String("fileName", t.FileName), zap.String("downloadUrl", redactURLForLog(t.DownloadURL)), zap.Error(err))
 			continue
 		}
 		enqueued++
@@ -327,6 +372,9 @@ func (h *Handler) downloadTasksMessage(msg WSMessage) string {
 		zap.String("msgType", msg.Type),
 		zap.Int("incoming", len(tasks)),
 		zap.Int("enqueued", enqueued),
+		zap.Int("rejected", rejected),
+		zap.Int("enqueueFailed", enqueueFailed),
+		zap.Int64("durationMs", time.Since(start).Milliseconds()),
 	)
 	if len(tasks) == 0 || enqueued > 0 {
 		return "true"
@@ -435,7 +483,11 @@ func extractTasks(msg WSMessage) ([]TaskDTO, bool) {
 	if msg.Message != "" {
 		var tasks []TaskDTO
 		if err := json.Unmarshal([]byte(msg.Message), &tasks); err != nil {
-			logger.Warn("解析浏览器接管任务数组失败", zap.Error(err))
+			logger.Warn("解析浏览器接管任务数组失败",
+				zap.String("type", clipForLog(msg.Type, 128)),
+				zap.Int("messageBytes", len(msg.Message)),
+				zap.Error(err),
+			)
 			return nil, false
 		}
 		if tasks == nil {
@@ -465,6 +517,11 @@ func extractTasks(msg WSMessage) ([]TaskDTO, bool) {
 		if err := json.Unmarshal(b, &single); err == nil && (single.DownloadURL != "" || single.FileName != "") {
 			return []TaskDTO{single}, true
 		}
+	}
+	if msg.Data != nil || msg.Payload != nil {
+		logger.Debug("旧版浏览器接管任务载荷无法解析为任务列表，已按空批次处理",
+			zap.String("type", clipForLog(msg.Type, 128)),
+		)
 	}
 	return []TaskDTO{}, true
 }

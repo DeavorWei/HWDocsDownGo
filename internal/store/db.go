@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"go.uber.org/zap"
@@ -17,8 +18,12 @@ var DB *gorm.DB
 
 // InitDB 初始化纯 Go SQLite 数据库
 func InitDB(dbPath string) (*gorm.DB, error) {
+	start := time.Now()
+	logger.Info("开始初始化 SQLite 数据库", zap.String("dbPath", dbPath))
 	dir := filepath.Dir(dbPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
+		logger.Error("初始化 SQLite 数据库失败: 创建数据库目录失败",
+			zap.String("dbPath", dbPath), zap.String("dir", dir), zap.Error(err))
 		return nil, fmt.Errorf("创建数据库目录失败: %w", err)
 	}
 
@@ -30,6 +35,7 @@ func InitDB(dbPath string) (*gorm.DB, error) {
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {
+		logger.Error("初始化 SQLite 数据库失败: 打开数据库失败", zap.String("dbPath", dbPath), zap.Error(err))
 		return nil, fmt.Errorf("打开 SQLite 数据库失败: %w", err)
 	}
 
@@ -38,6 +44,8 @@ func InitDB(dbPath string) (*gorm.DB, error) {
 	if err == nil {
 		sqlDB.SetMaxOpenConns(1)
 		sqlDB.SetMaxIdleConns(1)
+	} else {
+		logger.Warn("初始化 SQLite 数据库: 获取底层连接失败，跳过连接池限制", zap.String("dbPath", dbPath), zap.Error(err))
 	}
 
 	// 自动迁移所有模型
@@ -56,10 +64,11 @@ func InitDB(dbPath string) (*gorm.DB, error) {
 		&Setting{},
 	)
 	if err != nil {
+		logger.Error("初始化 SQLite 数据库失败: 表结构迁移失败", zap.String("dbPath", dbPath), zap.Error(err))
 		return nil, fmt.Errorf("数据库表迁移失败: %w", err)
 	}
 
 	DB = db
-	logger.Info("SQLite 数据库初始化与表迁移成功", zap.String("dbPath", dbPath))
+	logger.Info("SQLite 数据库初始化与表迁移成功", zap.String("dbPath", dbPath), zap.Duration("elapsed", time.Since(start)))
 	return db, nil
 }

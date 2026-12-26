@@ -2,10 +2,12 @@ package verify
 
 import (
 	"crypto"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,9 @@ import (
 	"time"
 
 	"github.com/smallstep/pkcs7"
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 const (
@@ -59,6 +64,24 @@ func (fsh *fileStreamHasher) Hash(hashFunc crypto.Hash, _ io.Reader) ([]byte, er
 		return nil, fmt.Errorf("流式读取待校验文件失败: %w", err)
 	}
 	return h.Sum(nil), nil
+}
+
+// certFields 生成用于失败诊断的证书标识字段（主题、序列号、SHA-256 指纹与有效期），不记录任何私钥或签名内容。
+func certFields(cert *x509.Certificate) []zap.Field {
+	if cert == nil {
+		return nil
+	}
+	fp := sha256.Sum256(cert.Raw)
+	fields := []zap.Field{
+		zap.String("certSubject", cert.Subject.String()),
+		zap.String("certFingerprintSHA256", hex.EncodeToString(fp[:])),
+		zap.Time("certNotBefore", cert.NotBefore),
+		zap.Time("certNotAfter", cert.NotAfter),
+	}
+	if cert.SerialNumber != nil {
+		fields = append(fields, zap.String("certSerial", cert.SerialNumber.String()))
+	}
+	return fields
 }
 
 // CMSVerifyOptions 控制 CMS 验签策略
@@ -123,11 +146,24 @@ func VerifyCMSDetachedFileWithOptions(filePath, sigPath string, opts CMSVerifyOp
 
 	// 对齐 CMSVerify.checkCertUsage：校验 KeyUsageDigitalSignature 与期望 EKU OID (1.3.6.1.4.1.2011.201.1.3.4)
 	if signer.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		logger.Warn("CMS 签名证书缺少 DigitalSignature KeyUsage",
+			append(certFields(signer),
+				zap.String("filePath", filePath),
+				zap.String("sigPath", sigPath),
+			)...,
+		)
 		return "", fmt.Errorf("%w: CMS 签名证书缺少 DigitalSignature KeyUsage", ErrSigInvalid)
 	}
 	if !opts.SkipEKUCheck && len(opts.ExpectedEKUOIDs) > 0 {
 		for _, wantOID := range opts.ExpectedEKUOIDs {
 			if !certHasEKUOID(signer, wantOID) {
+				logger.Warn("CMS 签名证书缺少必需的扩展密钥用法 OID",
+					append(certFields(signer),
+						zap.String("filePath", filePath),
+						zap.String("sigPath", sigPath),
+						zap.String("requiredOID", wantOID.String()),
+					)...,
+				)
 				return "", fmt.Errorf("%w: CMS 签名证书缺少必需的扩展密钥用法 OID (%s)", ErrSigInvalid, wantOID.String())
 			}
 		}
@@ -155,10 +191,27 @@ func VerifyCMSDetachedFileWithOptions(filePath, sigPath string, opts CMSVerifyOp
 	// 按签发者、证书角色与校验时间点核验 CRL 吊销状态（签名者证书与证书链中的全部证书）
 	if opts.CRL != nil {
 		if opts.CRL.IsRevokedAtForRole(signer, verifyTime, false) {
+			logger.Warn("CMS 签名证书已被 CRL 吊销",
+				append(certFields(signer),
+					zap.String("filePath", filePath),
+					zap.String("sigPath", sigPath),
+					zap.Time("verifyTime", verifyTime),
+					zap.Bool("hasTSA", hasTSA),
+				)...,
+			)
 			return "", fmt.Errorf("%w: CMS 签名证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, signer.SerialNumber.String())
 		}
 		for _, cert := range p7.Certificates {
 			if opts.CRL.IsRevokedAtForRole(cert, verifyTime, cert.IsCA) {
+				logger.Warn("CMS 证书链中证书已被 CRL 吊销",
+					append(certFields(cert),
+						zap.String("filePath", filePath),
+						zap.String("sigPath", sigPath),
+						zap.Time("verifyTime", verifyTime),
+						zap.Bool("hasTSA", hasTSA),
+						zap.Bool("isCA", cert.IsCA),
+					)...,
+				)
 				return "", fmt.Errorf("%w: CMS 证书链中证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, cert.SerialNumber.String())
 			}
 		}
@@ -186,6 +239,14 @@ func VerifyCMSDetachedFileWithOptions(filePath, sigPath string, opts CMSVerifyOp
 
 	// 有 TSA 时按经验证的 TSA GenTime 验链；无 TSA 时必须强制按当前 UTC 时间验链，杜绝伪造回拨 signingTime 绕过过期校验
 	if err := p7.VerifyWithChainAtTime(trustStore, verifyTime); err != nil {
+		logger.Warn("CMS 签名与证书链校验失败",
+			append(certFields(signer),
+				zap.String("filePath", filePath),
+				zap.String("sigPath", sigPath),
+				zap.Time("verifyTime", verifyTime),
+				zap.Bool("hasTSA", hasTSA),
+			)...,
+		)
 		if hasTSA {
 			return "", fmt.Errorf("%w: CMS 签名与证书链(TSA时间=%s)校验失败: %v", ErrSigInvalid, verifyTime.Format(time.RFC3339), err)
 		}
@@ -311,7 +372,13 @@ func extractAndVerifyTimestamp(si *asn1SignerInfo, trustStore *x509.CertPool, cr
 	if tsaSigner == nil {
 		return time.Time{}, false, fmt.Errorf("%w: 未找到 TSA 签名证书", ErrSigInvalid)
 	}
+	tsaFields := append(certFields(tsaSigner), zap.String("certRole", "tsa"))
+	warnTSA := func(msg string, extra ...zap.Field) {
+		fields := append(append([]zap.Field{}, tsaFields...), extra...)
+		logger.Warn(msg, fields...)
+	}
 	if tsaSigner.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		warnTSA("TSA 时间戳签名证书缺少 DigitalSignature KeyUsage")
 		return time.Time{}, false, fmt.Errorf("%w: TSA 证书缺少 DigitalSignature KeyUsage", ErrSigInvalid)
 	}
 	hasTimeStampingEKU := false
@@ -322,38 +389,57 @@ func extractAndVerifyTimestamp(si *asn1SignerInfo, trustStore *x509.CertPool, cr
 		}
 	}
 	if !hasTimeStampingEKU {
+		warnTSA("TSA 时间戳签名证书缺少 id-kp-timeStamping EKU")
 		return time.Time{}, false, fmt.Errorf("%w: TSA 证书缺少 id-kp-timeStamping EKU", ErrSigInvalid)
 	}
 
 	var tstInfo asn1TSTInfo
 	if _, err := asn1.Unmarshal(tsP7.Content, &tstInfo); err != nil {
+		warnTSA("解析 TSA TSTInfo 失败", zap.Error(err))
 		return time.Time{}, false, fmt.Errorf("%w: 解析 TSTInfo 失败: %v", ErrSigInvalid, err)
 	}
 	hashAlgo, err := hashForOID(tstInfo.MessageImprint.HashAlgorithm.Algorithm)
 	if err != nil {
+		warnTSA("TSA 时间戳摘要算法不受支持", zap.Error(err))
 		return time.Time{}, false, fmt.Errorf("%w: %v", ErrSigInvalid, err)
 	}
 	h := hashAlgo.New()
 	_, _ = h.Write(si.EncryptedDigest)
 	expectedDigest := h.Sum(nil)
 	if subtle.ConstantTimeCompare(expectedDigest, tstInfo.MessageImprint.HashedMessage) != 1 {
+		warnTSA("TSA MessageImprint 与 CMS 签名摘要不匹配", zap.Time("genTime", tstInfo.GenTime.UTC()))
 		return time.Time{}, false, fmt.Errorf("%w: TSA MessageImprint 与 CMS 签名摘要不匹配", ErrSigInvalid)
 	}
 
 	genTime := tstInfo.GenTime.UTC()
 	if crl != nil {
 		if crl.IsRevokedAtForRole(tsaSigner, genTime, true) {
+			warnTSA("TSA 签名证书已被 CRL 吊销", zap.Time("genTime", genTime))
 			return time.Time{}, false, fmt.Errorf("%w: TSA 签名证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, tsaSigner.SerialNumber.String())
 		}
 		for _, cert := range tsP7.Certificates {
 			if crl.IsRevokedAtForRole(cert, genTime, true) {
+				logger.Warn("TSA 证书链中证书已被 CRL 吊销",
+					append(certFields(cert),
+						zap.String("certRole", "tsa-chain"),
+						zap.Time("genTime", genTime),
+						zap.Bool("isCA", cert.IsCA),
+					)...,
+				)
 				return time.Time{}, false, fmt.Errorf("%w: TSA 证书链中证书已被 CRL 吊销 (serial=%s)", ErrCertRevoked, cert.SerialNumber.String())
 			}
 		}
 	}
 
 	if err := tsP7.VerifyWithChainAtTime(trustStore, genTime); err != nil {
+		warnTSA("TSA 时间戳签名链校验失败", zap.Time("genTime", genTime))
 		return time.Time{}, false, fmt.Errorf("%w: TSA 时间戳签名链校验失败: %v", ErrSigInvalid, err)
 	}
+	logger.Debug("CMS RFC3161 TSA 时间戳校验通过",
+		append(certFields(tsaSigner),
+			zap.String("certRole", "tsa"),
+			zap.Time("genTime", genTime),
+		)...,
+	)
 	return genTime, true, nil
 }

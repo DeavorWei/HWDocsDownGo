@@ -61,16 +61,16 @@ func NewDownloadManager(repo *store.Repository, docCrawler *crawler.DocCrawler) 
 		maxWorkers = cfg.MaxConcurrent
 	}
 	dm := &DownloadManager{
-		repo:        repo,
-		docCrawler:  docCrawler,
-		rateLimiter: NewRateLimiter(cfg.RateLimitKBps),
-		cpuMonitor:  cpuMon,
+		repo:           repo,
+		docCrawler:     docCrawler,
+		rateLimiter:    NewRateLimiter(cfg.RateLimitKBps),
+		cpuMonitor:     cpuMon,
 		runners:        make(map[string]*DownloadTaskRunner),
 		queuedGen:      make(map[string]uint64),
 		pendingRequeue: make(map[string]bool),
 		taskQueue:      make(chan queuedTask, 2000),
-		maxWorkers:  maxWorkers,
-		stopChan:    make(chan struct{}),
+		maxWorkers:     maxWorkers,
+		stopChan:       make(chan struct{}),
 	}
 	dm.slotCond = sync.NewCond(&dm.slotMu)
 	logger.SafeGo("download-worker-loop", dm.workerLoop)
@@ -124,6 +124,7 @@ func (dm *DownloadManager) SetRateLimitKBps(kbps int) {
 	if dm.rateLimiter != nil {
 		dm.rateLimiter.SetLimitKBps(kbps)
 	}
+	logger.Info("下载管理器全局限速已热更新", zap.Int("rateLimitKBps", kbps))
 }
 
 // SetCPUThrottleEnabled 动态开关 CPU 退避保护
@@ -174,6 +175,7 @@ func (dm *DownloadManager) enqueueToken(item queuedTask) {
 		logger.SafeGo("async-enqueue-"+item.id, func() {
 			select {
 			case <-dm.stopChan:
+				logger.Debug("下载管理器已停止，放弃异步排队", zap.String("taskId", item.id))
 			case dm.taskQueue <- item:
 			}
 		})
@@ -187,7 +189,11 @@ func (dm *DownloadManager) AddTask(doc *store.Document) (*store.DownloadTask, er
 
 	if _, queued := dm.queuedGen[taskID]; queued {
 		dm.mu.Unlock()
-		return dm.repo.GetDownloadTaskByID(taskID)
+		existing, err := dm.repo.GetDownloadTaskByID(taskID)
+		if err != nil {
+			logger.Error("读取已排队下载任务失败", zap.String("taskId", taskID), zap.Error(err))
+		}
+		return existing, err
 	}
 
 	if runner, exists := dm.runners[taskID]; exists {
@@ -215,6 +221,7 @@ func (dm *DownloadManager) AddTask(doc *store.Document) (*store.DownloadTask, er
 		}
 		if err := dm.repo.CreateDownloadTask(task); err != nil {
 			dm.mu.Unlock()
+			logger.Error("旧任务退场重排队时保存下载任务记录失败", zap.String("taskId", taskID), zap.Error(err))
 			return nil, err
 		}
 		dm.pendingRequeue[taskID] = true
@@ -266,13 +273,21 @@ func (dm *DownloadManager) AddTask(doc *store.Document) (*store.DownloadTask, er
 func (dm *DownloadManager) BatchAddTasks(docs []store.Document) ([]*store.DownloadTask, error) {
 	logger.Info("批量添加下载任务", zap.Int("count", len(docs)))
 	var tasks []*store.DownloadTask
+	failed := 0
 	for _, d := range docs {
 		t, err := dm.AddTask(&d)
 		if err == nil && t != nil {
 			tasks = append(tasks, t)
+		} else if err != nil {
+			failed++
+			logger.Warn("批量添加下载任务失败: 单条任务入队失败",
+				zap.String("docNid", d.NID),
+				zap.String("docName", d.Name),
+				zap.Error(err),
+			)
 		}
 	}
-	logger.Info("批量添加下载任务完成", zap.Int("enqueued", len(tasks)))
+	logger.Info("批量添加下载任务完成", zap.Int("requested", len(docs)), zap.Int("enqueued", len(tasks)), zap.Int("failed", failed))
 	return tasks, nil
 }
 
@@ -287,8 +302,15 @@ func (dm *DownloadManager) PauseTask(taskID string) {
 		logger.Info("下载任务已触发暂停", zap.String("taskId", taskID))
 	} else {
 		// 若任务尚未被 worker 取走，更新数据库状态为 Paused，防止陈旧队列项执行
-		if task, err := dm.repo.GetDownloadTaskByID(taskID); err == nil && task != nil && task.Status == int(StatusQueued) {
-			_ = dm.repo.UpdateDownloadTaskProgress(taskID, task.DownloadedBytes, task.TotalBytes, task.Progress, 0, int(StatusPaused), "")
+		task, err := dm.repo.GetDownloadTaskByID(taskID)
+		if err != nil {
+			logger.Warn("暂停任务时读取下载任务记录失败", zap.String("taskId", taskID), zap.Error(err))
+		} else if task == nil {
+			logger.Warn("暂停任务时未找到下载任务记录", zap.String("taskId", taskID))
+		} else if task.Status == int(StatusQueued) {
+			if wErr := dm.repo.UpdateDownloadTaskProgress(taskID, task.DownloadedBytes, task.TotalBytes, task.Progress, 0, int(StatusPaused), ""); wErr != nil {
+				logger.Error("暂停排队中的下载任务失败: 保存 Paused 状态出错", zap.String("taskId", taskID), zap.Error(wErr))
+			}
 		}
 	}
 }
@@ -313,6 +335,7 @@ func (dm *DownloadManager) ResumeTask(taskID string) error {
 		task.Status = int(StatusQueued)
 		if err := dm.repo.CreateDownloadTask(task); err != nil {
 			dm.mu.Unlock()
+			logger.Error("恢复下载任务失败: 旧协程退出前保存排队状态出错", zap.String("taskId", taskID), zap.Error(err))
 			return err
 		}
 		dm.pendingRequeue[taskID] = true
@@ -323,6 +346,7 @@ func (dm *DownloadManager) ResumeTask(taskID string) error {
 	task.Status = int(StatusQueued)
 	if err := dm.repo.CreateDownloadTask(task); err != nil {
 		dm.mu.Unlock()
+		logger.Error("恢复下载任务失败: 保存排队状态出错", zap.String("taskId", taskID), zap.Error(err))
 		return err
 	}
 	dm.nextGen++
@@ -357,7 +381,11 @@ func (dm *DownloadManager) AddDirectURLTask(fileName, downloadURL, downloadDir, 
 	dm.mu.Lock()
 	if _, queued := dm.queuedGen[taskID]; queued {
 		dm.mu.Unlock()
-		return dm.repo.GetDownloadTaskByID(taskID)
+		existing, err := dm.repo.GetDownloadTaskByID(taskID)
+		if err != nil {
+			logger.Error("读取已排队直链下载任务失败", zap.String("taskId", taskID), zap.Error(err))
+		}
+		return existing, err
 	}
 	if runner, running := dm.runners[taskID]; running {
 		dm.mu.Unlock()
@@ -382,6 +410,7 @@ func (dm *DownloadManager) AddDirectURLTask(fileName, downloadURL, downloadDir, 
 	}
 	if err := dm.repo.CreateDownloadTask(task); err != nil {
 		dm.mu.Unlock()
+		logger.Error("保存直链下载任务记录失败", zap.String("taskId", taskID), zap.String("fileName", fileName), zap.Error(err))
 		return nil, err
 	}
 	dm.nextGen++
@@ -397,25 +426,36 @@ func (dm *DownloadManager) AddDirectURLTask(fileName, downloadURL, downloadDir, 
 // HasDuplicateTask 检查是否已有同名或同直链的活跃/已完成任务
 func (dm *DownloadManager) HasDuplicateTask(fileName, downloadURL string) bool {
 	t, err := dm.repo.FindDuplicateDownloadTask(fileName, downloadURL)
+	if err != nil {
+		logger.Debug("检查重复下载任务失败", zap.String("fileName", fileName), zap.Error(err))
+	}
 	return err == nil && t != nil
 }
 
 // CancelTask 取消并删除下载任务
 func (dm *DownloadManager) CancelTask(taskID string) {
 	dm.PauseTask(taskID)
-	_ = dm.repo.DeleteDownloadTask(taskID)
+	if err := dm.repo.DeleteDownloadTask(taskID); err != nil {
+		logger.Error("删除下载任务记录失败", zap.String("taskId", taskID), zap.Error(err))
+		return
+	}
 	logger.Info("下载任务已移除", zap.String("taskId", taskID))
 }
 
 // SoftDeleteTask 暂停并将任务移入回收站
 func (dm *DownloadManager) SoftDeleteTask(taskID string) error {
 	dm.PauseTask(taskID)
-	return dm.repo.SoftDeleteDownloadTask(taskID)
+	if err := dm.repo.SoftDeleteDownloadTask(taskID); err != nil {
+		logger.Error("移入回收站失败: 软删除下载任务记录出错", zap.String("taskId", taskID), zap.Error(err))
+		return err
+	}
+	return nil
 }
 
 // RestoreTask 从回收站恢复任务，若原任务未完成则自动重新入队
 func (dm *DownloadManager) RestoreTask(taskID string) error {
 	if err := dm.repo.RestoreDownloadTask(taskID); err != nil {
+		logger.Error("从回收站恢复下载任务失败: 还原记录出错", zap.String("taskId", taskID), zap.Error(err))
 		return err
 	}
 	task, err := dm.repo.GetDownloadTaskByID(taskID)
@@ -432,20 +472,34 @@ func (dm *DownloadManager) RestoreTask(taskID string) error {
 func (dm *DownloadManager) PermanentDeleteTask(taskID string, deleteLocalFile bool) error {
 	dm.PauseTask(taskID)
 	if deleteLocalFile {
-		if t, err := dm.repo.GetDownloadTaskByID(taskID); err == nil && t != nil && t.SavePath != "" {
+		t, err := dm.repo.GetDownloadTaskByID(taskID)
+		if err != nil {
+			logger.Warn("永久删除任务时读取任务记录失败，跳过本地文件清理", zap.String("taskId", taskID), zap.Error(err))
+		} else if t != nil && t.SavePath != "" {
 			cfg := config.GetConfig()
 			cleanBase := filepath.Clean(cfg.DownloadDir)
 			cleanTarget := filepath.Clean(t.SavePath)
 			if rel, rErr := filepath.Rel(cleanBase, cleanTarget); rErr == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
-				_ = os.Remove(cleanTarget)
-				_ = os.Remove(cleanTarget + ".tmp")
-				_ = os.Remove(cleanTarget + ".asc")
-				_ = os.Remove(cleanTarget + ".p7s")
+				for _, p := range []string{cleanTarget, cleanTarget + ".tmp", cleanTarget + ".asc", cleanTarget + ".p7s"} {
+					if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+						logger.Warn("永久删除下载任务时清理本地文件失败", zap.String("taskId", taskID), zap.String("path", p), zap.Error(rmErr))
+					}
+				}
 				RemoveChunkState(cleanTarget + ".tmp")
+			} else {
+				logger.Warn("永久删除下载任务跳过本地文件清理: 保存路径不在下载目录内",
+					zap.String("taskId", taskID),
+					zap.String("savePath", cleanTarget),
+					zap.String("downloadDir", cleanBase),
+				)
 			}
 		}
 	}
-	return dm.repo.PermanentDeleteDownloadTask(taskID)
+	if err := dm.repo.PermanentDeleteDownloadTask(taskID); err != nil {
+		logger.Error("永久删除下载任务记录失败", zap.String("taskId", taskID), zap.Error(err))
+		return err
+	}
+	return nil
 }
 
 // ClearTaskRecords 一键清除下载队列记录（仅删除数据库记录并停止受影响的活跃任务，绝不删除任何本地文件）
@@ -457,6 +511,7 @@ func (dm *DownloadManager) ClearTaskRecords(scope string) (int64, error) {
 	switch normScope {
 	case "all", "completed", "failed", "pending", "downloading", "trash":
 	default:
+		logger.Warn("清除下载任务队列失败: 不支持的清除范围", zap.String("scope", scope))
 		return 0, fmt.Errorf("不支持的清除范围: %s", scope)
 	}
 
@@ -464,6 +519,7 @@ func (dm *DownloadManager) ClearTaskRecords(scope string) (int64, error) {
 	deletedIDs, affected, err := dm.repo.ClearDownloadTasks(normScope)
 	if err != nil {
 		dm.mu.Unlock()
+		logger.Error("清除下载任务队列失败", zap.String("scope", normScope), zap.Error(err))
 		return 0, err
 	}
 	cancelledRunners := 0
@@ -565,7 +621,11 @@ func (dm *DownloadManager) executeTask(item queuedTask) {
 	if err != nil || task == nil || task.DeletedAtSoft != nil || task.Status != int(StatusQueued) {
 		delete(dm.queuedGen, taskID)
 		dm.mu.Unlock()
-		logger.Debug("任务状态已变更或已移入回收站，跳过陈旧队列项", zap.String("taskId", taskID))
+		if err != nil {
+			logger.Error("调度下载任务失败: 读取任务记录出错，已跳过该队列项", zap.String("taskId", taskID), zap.Error(err))
+		} else {
+			logger.Debug("任务状态已变更或已移入回收站，跳过陈旧队列项", zap.String("taskId", taskID))
+		}
 		return
 	}
 
@@ -583,8 +643,13 @@ func (dm *DownloadManager) executeTask(item queuedTask) {
 	dm.mu.Unlock()
 
 	startTime := time.Now()
-	_ = runner.Run()
-	logger.Debug("下载任务执行结束", zap.String("taskId", taskID), zap.Duration("elapsed", time.Since(startTime)))
+	runErr := runner.Run()
+	logger.Debug("下载任务执行结束",
+		zap.String("taskId", taskID),
+		zap.Duration("elapsed", time.Since(startTime)),
+		zap.Int("finalStatus", runner.task.Status),
+		zap.String("runError", safeErrForLog(runErr)),
+	)
 
 	dm.mu.Lock()
 	if cur, ok := dm.runners[taskID]; ok && cur == runner {
@@ -593,8 +658,13 @@ func (dm *DownloadManager) executeTask(item queuedTask) {
 	var requeue *queuedTask
 	if dm.pendingRequeue[taskID] && !dm.isStopped() {
 		delete(dm.pendingRequeue, taskID)
-		if t, tErr := dm.repo.GetDownloadTaskByID(taskID); tErr == nil && t != nil && t.DeletedAtSoft == nil {
-			_ = dm.repo.UpdateDownloadTaskProgress(taskID, t.DownloadedBytes, t.TotalBytes, t.Progress, 0, int(StatusQueued), "")
+		t, tErr := dm.repo.GetDownloadTaskByID(taskID)
+		if tErr != nil {
+			logger.Warn("待重新排队的下载任务读取失败，放弃本次自动重排队", zap.String("taskId", taskID), zap.Error(tErr))
+		} else if t != nil && t.DeletedAtSoft == nil {
+			if uErr := dm.repo.UpdateDownloadTaskProgress(taskID, t.DownloadedBytes, t.TotalBytes, t.Progress, 0, int(StatusQueued), ""); uErr != nil {
+				logger.Warn("待重新排队的下载任务状态回写失败", zap.String("taskId", taskID), zap.Error(uErr))
+			}
 			dm.nextGen++
 			gen := dm.nextGen
 			dm.queuedGen[taskID] = gen

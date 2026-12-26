@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -32,13 +33,31 @@ var (
 func init() {
 	go func() {
 		for ev := range logBroadcastChan {
-			listenerMu.RLock()
-			for _, fn := range listeners {
-				fn(ev.level, ev.msg)
-			}
-			listenerMu.RUnlock()
+			notifyListeners(ev)
 		}
 	}()
+}
+
+// notifyListeners 将日志事件投递给所有订阅者。
+// 单个订阅者（如 WebSocket 推流）发生 Panic 时只记录错误，绝不中断日志广播协程。
+func notifyListeners(ev logEvent) {
+	listenerMu.RLock()
+	defer listenerMu.RUnlock()
+	for _, fn := range listeners {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if L != nil {
+						L.Error("日志订阅回调发生未捕获 Panic，已隔离",
+							zap.Any("panic", r),
+							zap.String("stack", string(debug.Stack())),
+						)
+					}
+				}
+			}()
+			fn(ev.level, ev.msg)
+		}()
+	}
 }
 
 // InitLogger 初始化 Zap 高性能日志记录器
@@ -58,10 +77,7 @@ func InitLogger(logDir string, debug bool, initialLevel string) (*zap.Logger, er
 	logFilePath := filepath.Join(logDir, "log.log")
 
 	// 1. 启动时转储现有的 log.log 为 日期+时间.log (精确到秒)
-	ArchiveOldLogOnStartup(logDir, logFilePath)
-
-	// 2. 检查并清理超过 180 天或总大小超过 1024MB 的旧日志
-	CleanOldLogs(logDir, 1024, 180)
+	archivePath, archiveErr := archiveOldLogOnStartup(logDir, logFilePath)
 
 	// 3. 文件滚动配置：单个文件最大 10MB，最多保留 180 天
 	lumberJackLogger := &lumberjack.Logger{
@@ -112,17 +128,45 @@ func InitLogger(logDir string, debug bool, initialLevel string) (*zap.Logger, er
 	)
 
 	core := zapcore.NewTee(fileCore, consoleCore)
-	loggerInstance := zap.New(core, zap.AddCaller(), zap.AddCallerSkip(1))
+	// Error 及以上级别附加调用栈，便于定位未包装的错误来源
+	loggerInstance := zap.New(core, zap.AddCaller(), zap.AddCallerSkip(1), zap.AddStacktrace(zapcore.ErrorLevel))
 
 	L = loggerInstance
 	Sugar = loggerInstance.Sugar()
+
+	// 2. 检查并清理超过 180 天或总大小超过 1024MB 的旧日志
+	cleanRes := cleanOldLogs(logDir, 1024, 180)
+	if archiveErr != nil {
+		Warn("启动时归档旧日志失败", zap.String("logDir", logDir), zap.Error(archiveErr))
+	}
+	if cleanRes.failed > 0 {
+		Warn("启动时清理旧日志存在失败项", zap.Int("failed", cleanRes.failed), zap.String("logDir", logDir))
+	}
+	Info("日志系统初始化完成",
+		zap.String("logFile", logFilePath),
+		zap.String("level", lvl.String()),
+		zap.String("archivedTo", archivePath),
+		zap.Int("removedByAge", cleanRes.removedByAge),
+		zap.Int("removedBySize", cleanRes.removedBySize),
+		zap.Int("cleanFailed", cleanRes.failed),
+	)
 
 	// 启动后台定时检查清理（每 1 小时检查清理一次）
 	go func() {
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for range ticker.C {
-			CleanOldLogs(logDir, 1024, 180)
+			res := cleanOldLogs(logDir, 1024, 180)
+			if res.failed > 0 {
+				Warn("定时清理旧日志存在失败项", zap.Int("failed", res.failed), zap.String("logDir", logDir))
+			}
+			if res.removedByAge+res.removedBySize > 0 {
+				Debug("定时清理旧日志完成",
+					zap.Int("removedByAge", res.removedByAge),
+					zap.Int("removedBySize", res.removedBySize),
+					zap.Int64("removedBytes", res.removedBytes),
+				)
+			}
 		}
 	}()
 
@@ -131,9 +175,16 @@ func InitLogger(logDir string, debug bool, initialLevel string) (*zap.Logger, er
 
 // ArchiveOldLogOnStartup 启动时将旧的 log.log 转储命名为 日期+时间.log (精确到秒)
 func ArchiveOldLogOnStartup(logDir, logFilePath string) {
+	_, _ = archiveOldLogOnStartup(logDir, logFilePath)
+}
+
+func archiveOldLogOnStartup(logDir, logFilePath string) (string, error) {
 	info, err := os.Stat(logFilePath)
 	if err != nil || os.IsNotExist(err) {
-		return
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		return "", nil
 	}
 	if info.Size() > 0 {
 		modTime := info.ModTime()
@@ -151,8 +202,12 @@ func ArchiveOldLogOnStartup(logDir, logFilePath string) {
 			counter++
 		}
 
-		_ = os.Rename(logFilePath, archivePath)
+		if err := os.Rename(logFilePath, archivePath); err != nil {
+			return "", fmt.Errorf("重命名 %s 为 %s 失败: %w", logFilePath, archivePath, err)
+		}
+		return archivePath, nil
 	}
+	return "", nil
 }
 
 type logFileInfo struct {
@@ -161,13 +216,27 @@ type logFileInfo struct {
 	modTime time.Time
 }
 
+// cleanResult 记录一次旧日志清理的结果，供调用方输出可观测日志。
+type cleanResult struct {
+	removedByAge  int
+	removedBySize int
+	removedBytes  int64
+	failed        int
+}
+
 // CleanOldLogs 清理旧日志：
 // 1. 删除修改时间超过 maxAgeDays (默认180天) 的旧日志
 // 2. 若目录内日志总大小超过 maxTotalMB (默认1024MB)，按修改时间从最旧到最新依次删除，直到总大小 <= maxTotalMB
 func CleanOldLogs(logDir string, maxTotalMB int64, maxAgeDays int) {
+	_ = cleanOldLogs(logDir, maxTotalMB, maxAgeDays)
+}
+
+func cleanOldLogs(logDir string, maxTotalMB int64, maxAgeDays int) cleanResult {
+	var res cleanResult
 	entries, err := os.ReadDir(logDir)
 	if err != nil {
-		return
+		res.failed++
+		return res
 	}
 
 	now := time.Now()
@@ -196,7 +265,12 @@ func CleanOldLogs(logDir string, maxTotalMB int64, maxAgeDays int) {
 		if name != "log.log" {
 			// 1. 超过 maxAgeDays 则删除
 			if now.Sub(info.ModTime()) > maxAgeDuration {
-				_ = os.Remove(filePath)
+				if rmErr := os.Remove(filePath); rmErr != nil {
+					res.failed++
+				} else {
+					res.removedByAge++
+					res.removedBytes += info.Size()
+				}
 				continue
 			}
 			archiveLogs = append(archiveLogs, logFileInfo{
@@ -220,33 +294,67 @@ func CleanOldLogs(logDir string, maxTotalMB int64, maxAgeDays int) {
 			}
 			if err := os.Remove(file.path); err == nil {
 				totalBytes -= file.size
+				res.removedBySize++
+				res.removedBytes += file.size
+			} else {
+				res.failed++
 			}
 		}
 	}
+	return res
 }
 
 func parseLogLevel(levelStr string) zapcore.Level {
+	lvl, _ := parseLogLevelStrict(levelStr)
+	return lvl
+}
+
+// parseLogLevelStrict 解析日志级别并返回是否为合法取值；非法值回退为 warn。
+func parseLogLevelStrict(levelStr string) (zapcore.Level, bool) {
 	switch strings.ToLower(strings.TrimSpace(levelStr)) {
 	case "debug":
-		return zapcore.DebugLevel
+		return zapcore.DebugLevel, true
 	case "info":
-		return zapcore.InfoLevel
+		return zapcore.InfoLevel, true
 	case "warn", "warning":
-		return zapcore.WarnLevel
+		return zapcore.WarnLevel, true
 	case "error":
-		return zapcore.ErrorLevel
+		return zapcore.ErrorLevel, true
 	default:
-		return zapcore.WarnLevel
+		return zapcore.WarnLevel, false
 	}
 }
 
 // SetLevel 动态调整日志输出级别 (debug / info / warn / error)
 func SetLevel(levelStr string) {
 	old := atomicLevel.Level().String()
-	lvl := parseLogLevel(levelStr)
+	lvl, valid := parseLogLevelStrict(levelStr)
 	atomicLevel.SetLevel(lvl)
-	if L != nil && old != lvl.String() {
-		L.Info("动态调整系统日志输出级别", zap.String("oldLevel", old), zap.String("newLevel", lvl.String()))
+	if L == nil {
+		return
+	}
+	if !valid {
+		Warn("收到非法的日志级别配置，已回退为 warn",
+			zap.String("requested", levelStr),
+			zap.String("oldLevel", old),
+			zap.String("newLevel", lvl.String()),
+		)
+		return
+	}
+	if old == lvl.String() {
+		return
+	}
+	// 在“新级别”上输出，确保无论调高还是调低级别，这条变更审计日志都可见
+	fields := []zap.Field{zap.String("oldLevel", old), zap.String("newLevel", lvl.String())}
+	switch lvl {
+	case zapcore.DebugLevel:
+		Debug("动态调整系统日志输出级别", fields...)
+	case zapcore.InfoLevel:
+		Info("动态调整系统日志输出级别", fields...)
+	case zapcore.WarnLevel:
+		Warn("动态调整系统日志输出级别", fields...)
+	default:
+		Error("动态调整系统日志输出级别", fields...)
 	}
 }
 

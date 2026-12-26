@@ -84,6 +84,14 @@ func (s *Scheduler) SetRunOnStart(enabled bool) {
 func (s *Scheduler) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	s.cancel = cancel
+	s.mu.RLock()
+	initialRun := s.runOnStart
+	s.mu.RUnlock()
+	logger.Info("后台定时巡检调度器启动",
+		zap.Int("jobs", len(s.statuses)),
+		zap.Bool("runOnStart", initialRun),
+		zap.String("backupDir", s.backupDir),
+	)
 
 	s.spawnJob(ctx, "upgrade_check", 6*time.Hour, s.RunUpgradeCheck)
 	s.spawnJob(ctx, "offline_check", 12*time.Hour, s.RunOfflineCheck)
@@ -97,6 +105,7 @@ func (s *Scheduler) Stop() {
 		s.cancel()
 	}
 	s.wg.Wait()
+	logger.Info("后台定时巡检调度器已停止")
 }
 
 func (s *Scheduler) spawnJob(ctx context.Context, name string, interval time.Duration, fn func(context.Context) (string, error)) {
@@ -105,11 +114,14 @@ func (s *Scheduler) spawnJob(ctx context.Context, name string, interval time.Dur
 	s.mu.RUnlock()
 
 	s.wg.Add(1)
-	go func() {
+	// 使用 SafeGo 包装，单个定时任务发生 Panic 时记录堆栈而不拖垮整个进程
+	logger.SafeGo("scheduler-"+name, func() {
 		defer s.wg.Done()
+		logger.Debug("定时任务调度循环已启动", zap.String("job", name), zap.Duration("interval", interval))
 		if initialRun {
 			select {
 			case <-ctx.Done():
+				logger.Debug("定时任务在首次执行前已被取消", zap.String("job", name))
 				return
 			default:
 				s.execAndRecord(ctx, name, fn)
@@ -125,11 +137,13 @@ func (s *Scheduler) spawnJob(ctx context.Context, name string, interval time.Dur
 				s.execAndRecord(ctx, name, fn)
 			}
 		}
-	}()
+	})
 }
 
 func (s *Scheduler) execAndRecord(ctx context.Context, name string, fn func(context.Context) (string, error)) (string, error) {
+	start := time.Now()
 	msg, err := fn(ctx)
+	duration := time.Since(start)
 	s.mu.Lock()
 	st, ok := s.statuses[name]
 	if !ok {
@@ -140,10 +154,19 @@ func (s *Scheduler) execAndRecord(ctx context.Context, name string, fn func(cont
 	st.LastMsg = msg
 	if err != nil {
 		st.LastError = err.Error()
-		logger.Warn("定时任务执行异常", zap.String("job", name), zap.Error(err))
+		logger.Error("定时任务执行失败",
+			zap.String("job", name),
+			zap.Duration("duration", duration),
+			zap.String("msg", msg),
+			zap.Error(err),
+		)
 	} else {
 		st.LastError = ""
-		logger.Info("定时任务执行完成", zap.String("job", name), zap.String("msg", msg))
+		logger.Info("定时任务执行完成",
+			zap.String("job", name),
+			zap.Duration("duration", duration),
+			zap.String("msg", msg),
+		)
 	}
 	s.mu.Unlock()
 	return msg, err
@@ -173,6 +196,7 @@ func (s *Scheduler) TriggerJob(ctx context.Context, name string) (string, error)
 	case "backup_and_crl":
 		return s.execAndRecord(ctx, name, s.RunBackupAndCRL)
 	default:
+		logger.Warn("收到未知的定时任务触发请求", zap.String("job", name))
 		return "", fmt.Errorf("未知的定时任务: %s", name)
 	}
 }
@@ -198,16 +222,20 @@ func inferOnlineItemFormat(item crawler.ICSLiteLibInfo) string {
 // RunUpgradeCheck 巡检本地 HDX/HWICS 文档库：使用 lang=all 查询并按格式分流选出系列内最高合规升级版本
 func (s *Scheduler) RunUpgradeCheck(ctx context.Context) (string, error) {
 	if s.repo == nil || s.icsLiteClient == nil {
+		logger.Debug("升级巡检跳过：依赖未初始化")
 		return "跳过（依赖未初始化）", nil
 	}
 	libs, err := s.repo.GetAllLocalLibraries()
 	if err != nil {
+		logger.Error("升级巡检读取本地文档库失败", zap.Error(err))
 		return "", err
 	}
+	logger.Debug("开始升级巡检", zap.Int("localLibraries", len(libs)))
 	checked, upgraded := 0, 0
 	var errs []string
 	for _, lib := range libs {
 		if ctx.Err() != nil {
+			logger.Debug("升级巡检被取消", zap.Error(ctx.Err()))
 			errs = append(errs, ctx.Err().Error())
 			break
 		}
@@ -218,6 +246,12 @@ func (s *Scheduler) RunUpgradeCheck(ctx context.Context) (string, error) {
 		// 对齐 ICSLite UpgradeInfoSchedule：使用 lang="all" 拉取全语言候选再在本地按语言与格式精确过滤
 		onlineItems, fErr := s.icsLiteClient.FetchDocInfos(ctx, lib.ProductName, "", "all", "all")
 		if fErr != nil {
+			logger.Warn("升级巡检拉取在线文档信息失败",
+				zap.String("productName", lib.ProductName),
+				zap.String("libId", lib.LibID),
+				zap.String("lang", lib.Lang),
+				zap.Error(fErr),
+			)
 			errs = append(errs, fmt.Sprintf("%s(%s): %v", lib.ProductName, lib.LibID, fErr))
 			continue
 		}
@@ -264,13 +298,29 @@ func (s *Scheduler) RunUpgradeCheck(ctx context.Context) (string, error) {
 		if best, ok := version.SelectBestUpgradeCandidate(cur, candidates); ok && best != nil {
 			latestVer := strings.TrimSpace(best.ProductVersion + " " + best.LibVersion)
 			if uErr := s.repo.UpdateLocalLibraryUpgradeOnly(lib.ID, true, latestVer, best.DownloadURL); uErr != nil {
+				logger.Warn("升级巡检更新本地库可升级标记失败",
+					zap.String("localId", lib.ID),
+					zap.String("productName", lib.ProductName),
+					zap.String("libId", lib.LibID),
+					zap.Error(uErr),
+				)
 				errs = append(errs, fmt.Sprintf("update %s: %v", lib.ID, uErr))
 				continue
 			}
 			upgraded++
+			logger.Debug("升级巡检标记可升级",
+				zap.String("localId", lib.ID),
+				zap.String("libId", lib.LibID),
+				zap.String("latestVersion", latestVer),
+			)
 		} else {
 			// 对齐 UpgradeLibBusinessHandler：拉取成功但无合规新版本时，清除过期的可升级标记
 			if uErr := s.repo.UpdateLocalLibraryUpgradeOnly(lib.ID, false, "", ""); uErr != nil {
+				logger.Warn("升级巡检清除本地库可升级标记失败",
+					zap.String("localId", lib.ID),
+					zap.String("libId", lib.LibID),
+					zap.Error(uErr),
+				)
 				errs = append(errs, fmt.Sprintf("clear %s: %v", lib.ID, uErr))
 			}
 		}
@@ -285,10 +335,12 @@ func (s *Scheduler) RunUpgradeCheck(ctx context.Context) (string, error) {
 // RunOfflineCheck 检查本地文档库是否已在官网下线（发送真实文档 NID 或 LibID，绝不发送本地合成 LIB_<hash> 主键）
 func (s *Scheduler) RunOfflineCheck(ctx context.Context) (string, error) {
 	if s.repo == nil || s.icsLiteClient == nil {
+		logger.Debug("下线巡检跳过：依赖未初始化")
 		return "跳过（依赖未初始化）", nil
 	}
 	libs, err := s.repo.GetAllLocalLibraries()
 	if err != nil {
+		logger.Error("下线巡检读取本地文档库失败", zap.Error(err))
 		return "", err
 	}
 	var req []crawler.OfflineCheckItem
@@ -330,10 +382,13 @@ func (s *Scheduler) RunOfflineCheck(ctx context.Context) (string, error) {
 		}
 	}
 	if len(req) == 0 {
+		logger.Debug("下线巡检无需检查项", zap.Int("localLibraries", len(libs)))
 		return "已检查 0 项，其中 0 项已下线", nil
 	}
+	logger.Debug("开始下线巡检", zap.Int("localLibraries", len(libs)), zap.Int("checkItems", len(req)))
 	results, err := s.icsLiteClient.CheckDocsOffline(ctx, req)
 	if err != nil {
+		logger.Error("下线巡检批量查询失败", zap.Int("checkItems", len(req)), zap.Error(err))
 		return "", err
 	}
 	offlineCount := 0
@@ -342,6 +397,12 @@ func (s *Scheduler) RunOfflineCheck(ctx context.Context) (string, error) {
 		if matchedLibs, ok := libsByDocID[r.DocID]; ok {
 			for _, lib := range matchedLibs {
 				if uErr := s.repo.UpdateLocalLibraryOfflineOnly(lib.ID, r.IsOffline); uErr != nil {
+					logger.Warn("下线巡检更新本地库下线状态失败",
+						zap.String("localId", lib.ID),
+						zap.String("docId", r.DocID),
+						zap.Bool("offline", r.IsOffline),
+						zap.Error(uErr),
+					)
 					errs = append(errs, fmt.Sprintf("update %s: %v", lib.ID, uErr))
 					continue
 				}
@@ -361,16 +422,20 @@ func (s *Scheduler) RunOfflineCheck(ctx context.Context) (string, error) {
 // RunFavoriteCheck 巡检收藏文档更新：使用 lang=all 拉取并按格式、语言、LibID 与在线可升级属性筛选最高候选版本
 func (s *Scheduler) RunFavoriteCheck(ctx context.Context) (string, error) {
 	if s.repo == nil || s.icsLiteClient == nil {
+		logger.Debug("收藏巡检跳过：依赖未初始化")
 		return "跳过（依赖未初始化）", nil
 	}
 	favs, err := s.repo.GetAllFavorites()
 	if err != nil {
+		logger.Error("收藏巡检读取收藏列表失败", zap.Error(err))
 		return "", err
 	}
+	logger.Debug("开始收藏巡检", zap.Int("favorites", len(favs)))
 	updated := 0
 	var errs []string
 	for _, fav := range favs {
 		if ctx.Err() != nil {
+			logger.Debug("收藏巡检被取消", zap.Error(ctx.Err()))
 			errs = append(errs, ctx.Err().Error())
 			break
 		}
@@ -379,6 +444,11 @@ func (s *Scheduler) RunFavoriteCheck(ctx context.Context) (string, error) {
 		}
 		items, fErr := s.icsLiteClient.FetchDocInfos(ctx, fav.ProductName, "", "all", "all")
 		if fErr != nil {
+			logger.Warn("收藏巡检拉取在线文档信息失败",
+				zap.String("nid", fav.NID),
+				zap.String("productName", fav.ProductName),
+				zap.Error(fErr),
+			)
 			errs = append(errs, fmt.Sprintf("%s(%s): %v", fav.ProductName, fav.NID, fErr))
 			continue
 		}
@@ -451,6 +521,11 @@ func (s *Scheduler) RunFavoriteCheck(ctx context.Context) (string, error) {
 		if bestItem != nil {
 			latestVer := strings.TrimSpace(bestItem.ProductVersion + " " + bestItem.LibVersion)
 			if uErr := s.repo.UpdateFavoriteLatestStatus(fav.NID, true, latestVer, bestItem.DocDownloadURL, strings.TrimSpace(bestItem.OnlineURL)); uErr != nil {
+				logger.Warn("收藏巡检更新新版标记失败",
+					zap.String("nid", fav.NID),
+					zap.String("latestVersion", latestVer),
+					zap.Error(uErr),
+				)
 				errs = append(errs, fmt.Sprintf("update fav %s: %v", fav.NID, uErr))
 				continue
 			}
@@ -458,6 +533,10 @@ func (s *Scheduler) RunFavoriteCheck(ctx context.Context) (string, error) {
 		} else {
 			// 拉取成功但无更新版本时，重置过期的新版标记（仅更新最新版本列，不覆写整行）
 			if uErr := s.repo.UpdateFavoriteLatestStatus(fav.NID, false, "", "", ""); uErr != nil {
+				logger.Warn("收藏巡检重置新版标记失败",
+					zap.String("nid", fav.NID),
+					zap.Error(uErr),
+				)
 				errs = append(errs, fmt.Sprintf("reset fav %s: %v", fav.NID, uErr))
 			}
 		}
@@ -475,16 +554,21 @@ func (s *Scheduler) RunCertRenewCheck(ctx context.Context) (string, error) {
 	cm := s.houpCertMgr
 	s.mu.RUnlock()
 	if cm == nil {
+		logger.Debug("HOUP 证书续期巡检跳过：证书管理器未初始化")
 		return "跳过（HOUP 证书管理器未初始化）", nil
 	}
 	st := cm.GetStatus()
 	if !st.HasCert {
+		logger.Debug("HOUP 证书续期巡检跳过：当前未签发证书")
 		return "当前未签发 HOUP 证书，跳过续期", nil
 	}
 	if !st.NeedsRenew {
+		logger.Debug("HOUP 证书续期巡检完成：无需续期", zap.Time("notAfter", st.NotAfter))
 		return fmt.Sprintf("HOUP 证书有效至 %s，无需续期", st.NotAfter.Format("2006-01-02")), nil
 	}
+	logger.Info("HOUP 证书即将过期，开始自动续期", zap.Time("notAfter", st.NotAfter))
 	if err := cm.EnsureValidCert(ctx); err != nil {
+		logger.Error("HOUP 证书自动续期失败", zap.Time("notAfter", st.NotAfter), zap.Error(err))
 		return "", fmt.Errorf("HOUP 证书自动续期失败: %w", err)
 	}
 	stAfter := cm.GetStatus()
@@ -493,13 +577,17 @@ func (s *Scheduler) RunCertRenewCheck(ctx context.Context) (string, error) {
 
 func (s *Scheduler) RunBackupAndCRL(ctx context.Context) (string, error) {
 	if s.repo == nil {
+		logger.Debug("SQLite 热备跳过：仓储未初始化")
 		return "跳过", nil
 	}
 	if err := os.MkdirAll(s.backupDir, 0755); err != nil {
+		logger.Error("创建 SQLite 备份目录失败", zap.String("backupDir", s.backupDir), zap.Error(err))
 		return "", err
 	}
 	backupFile := filepath.Join(s.backupDir, fmt.Sprintf("hwdocs_%s.db", time.Now().Format("20060102_150405")))
+	logger.Debug("开始 SQLite 热备份", zap.String("backupFile", backupFile))
 	if err := s.repo.BackupSQLite(backupFile); err != nil {
+		logger.Error("SQLite 热备份失败", zap.String("backupFile", backupFile), zap.Error(err))
 		return "", fmt.Errorf("SQLite 热备份失败: %w", err)
 	}
 	pruneOldBackups(s.backupDir, MaxKeepBackups)
@@ -508,8 +596,10 @@ func (s *Scheduler) RunBackupAndCRL(ctx context.Context) (string, error) {
 	if s.crlMgr != nil {
 		if cnt, err := s.crlMgr.Update(ctx); err != nil {
 			crlMsg = "CRL 更新失败: " + err.Error()
+			logger.Warn("CRL 刷新失败", zap.Error(err))
 		} else {
 			crlMsg = fmt.Sprintf("CRL 已刷新 (%d 条吊销记录)", cnt)
+			logger.Debug("CRL 刷新完成", zap.Int("revokedCount", cnt))
 		}
 	}
 	return fmt.Sprintf("已热备至 %s；%s", filepath.Base(backupFile), crlMsg), nil
@@ -518,6 +608,7 @@ func (s *Scheduler) RunBackupAndCRL(ctx context.Context) (string, error) {
 func pruneOldBackups(dir string, keep int) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		logger.Warn("读取 SQLite 备份目录失败，跳过旧备份清理", zap.String("backupDir", dir), zap.Error(err))
 		return
 	}
 	var dbFiles []os.DirEntry
@@ -533,6 +624,11 @@ func pruneOldBackups(dir string, keep int) {
 		return dbFiles[i].Name() > dbFiles[j].Name() // 新时间戳排前
 	})
 	for _, old := range dbFiles[keep:] {
-		_ = os.Remove(filepath.Join(dir, old.Name()))
+		p := filepath.Join(dir, old.Name())
+		if rmErr := os.Remove(p); rmErr != nil {
+			logger.Warn("删除旧 SQLite 备份失败", zap.String("backupFile", p), zap.Error(rmErr))
+		} else {
+			logger.Debug("已清理旧 SQLite 备份", zap.String("backupFile", p))
+		}
 	}
 }

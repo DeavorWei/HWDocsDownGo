@@ -108,7 +108,7 @@ func (h *ServerHandler) SearchICSLiteOfficeDocs(c *gin.Context) {
 	}
 	var req crawler.OfficeQueryReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	resp, err := h.icsLiteClient.FetchOfficeDocs(c.Request.Context(), req)
@@ -127,7 +127,7 @@ func (h *ServerHandler) CheckICSLiteDocsOffline(c *gin.Context) {
 	}
 	var items []crawler.OfflineCheckItem
 	if err := c.ShouldBindJSON(&items); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	res, err := h.icsLiteClient.CheckDocsOffline(c.Request.Context(), items)

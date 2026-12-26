@@ -1,11 +1,15 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -154,13 +158,17 @@ func success(c *gin.Context, data interface{}) {
 	})
 }
 
-func fail(c *gin.Context, code int, msg string) {
+// failWithFields 记录失败日志并返回统一失败响应；extra 仅作为日志上下文，不改变响应内容
+func failWithFields(c *gin.Context, code int, msg string, extra ...zap.Field) {
 	fields := []zap.Field{
 		zap.String("method", c.Request.Method),
 		zap.String("path", c.Request.URL.Path),
+		zap.String("clientIp", c.ClientIP()),
 		zap.Int("bizCode", code),
-		zap.String("message", msg),
+		// 仅日志中的 message 做 URL 脱敏，响应体仍返回原始 msg，避免改变既有接口行为
+		zap.String("message", sanitizeURLsInText(msg)),
 	}
+	fields = append(fields, extra...)
 	if code >= 500 {
 		logger.Error("API 业务处理失败", fields...)
 	} else {
@@ -171,6 +179,71 @@ func fail(c *gin.Context, code int, msg string) {
 		"message": msg,
 		"data":    nil,
 	})
+}
+
+func fail(c *gin.Context, code int, msg string) {
+	failWithFields(c, code, msg)
+}
+
+// bindJSONOptional 解析可选请求体：空请求体视为未提供；格式错误记录日志后继续使用默认值（与原行为一致）
+func bindJSONOptional(c *gin.Context, dst interface{}) {
+	if err := c.ShouldBindJSON(dst); err != nil && !errors.Is(err, io.EOF) {
+		logger.Warn("API 请求体解析失败，已忽略并使用默认参数",
+			zap.String("method", c.Request.Method),
+			zap.String("path", c.Request.URL.Path),
+			zap.String("clientIp", c.ClientIP()),
+			errorField(err),
+		)
+	}
+}
+
+// sanitizeURLForLog 移除 URL 中的用户信息、查询串与片段，避免代理密码或下载签名进入日志
+func sanitizeURLForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	if u.User != nil {
+		u.User = url.User("***")
+	}
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
+}
+
+var apiLogURLPattern = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
+
+// sanitizeURLsInText 移除任意文本中 URL 的 userinfo、查询串与片段。
+// 下层返回的错误（例如 net/http 的 *url.Error 或代理测试错误）会携带原始 URL，
+// 这些错误会被 API 的 fail 日志记录，因此统一在写日志前脱敏；不影响返回给客户端的响应。
+func sanitizeURLsInText(text string) string {
+	if text == "" || !strings.Contains(text, "://") {
+		return text
+	}
+	return apiLogURLPattern.ReplaceAllStringFunc(text, func(match string) string {
+		u, err := url.Parse(match)
+		if err != nil || u.Host == "" {
+			return "<redacted-url>"
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		return u.String()
+	})
+}
+
+// errorField 将 error 转为已脱敏的日志字段，供 API 层所有错误日志统一使用。
+func errorField(err error) zap.Field {
+	if err == nil {
+		return zap.String("error", "")
+	}
+	return zap.String("error", sanitizeURLsInText(err.Error()))
 }
 
 // GetCategories 获取大类及二级产品线
@@ -240,7 +313,10 @@ func (h *ServerHandler) GetDocCategories(c *gin.Context) {
 func (h *ServerHandler) QueryDocuments(c *gin.Context) {
 	var q store.DocFilterQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误",
+			zap.String("query", sanitizeQueryForLog(c.Request.URL.RawQuery)),
+			errorField(err),
+		)
 		return
 	}
 	if c.Query("isRegex") == "true" || c.Query("isRegex") == "1" {
@@ -258,7 +334,10 @@ func (h *ServerHandler) QueryDocuments(c *gin.Context) {
 func (h *ServerHandler) GetFilteredDocNIDs(c *gin.Context) {
 	var q store.DocFilterQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误",
+			zap.String("query", sanitizeQueryForLog(c.Request.URL.RawQuery)),
+			errorField(err),
+		)
 		return
 	}
 	if c.Query("isRegex") == "true" || c.Query("isRegex") == "1" {
@@ -278,7 +357,7 @@ func (h *ServerHandler) AddDownloadTask(c *gin.Context) {
 		NIDs []string `json:"nids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || len(req.NIDs) == 0 {
-		logger.Warn("API 添加下载任务失败: 参数为空或格式错误")
+		logger.Warn("API 添加下载任务失败: 参数为空或格式错误", errorField(err), zap.Int("nidCount", len(req.NIDs)))
 		fail(c, 400, "请提供要下载的文档 NID 列表")
 		return
 	}
@@ -287,15 +366,30 @@ func (h *ServerHandler) AddDownloadTask(c *gin.Context) {
 	var addedTasks []*store.DownloadTask
 	for _, nid := range req.NIDs {
 		doc, err := h.repo.GetDocumentByNID(nid)
-		if err == nil && doc != nil {
-			t, err := h.downManager.AddTask(doc)
-			if err == nil {
-				addedTasks = append(addedTasks, t)
-			}
-		} else {
-			logger.Warn("未在数据库中找到文档记录", zap.String("nid", nid))
+		if err != nil {
+			logger.Warn("未在数据库中找到文档记录", zap.String("nid", nid), errorField(err))
+			continue
 		}
+		if doc == nil {
+			logger.Warn("未在数据库中找到文档记录", zap.String("nid", nid))
+			continue
+		}
+		t, addErr := h.downManager.AddTask(doc)
+		if addErr != nil {
+			logger.Warn("API 下载任务入队失败",
+				zap.String("nid", nid),
+				zap.String("docName", doc.Name),
+				errorField(addErr),
+			)
+			continue
+		}
+		addedTasks = append(addedTasks, t)
 	}
+	logger.Info("API 添加下载任务处理完成",
+		zap.Int("requested", len(req.NIDs)),
+		zap.Int("added", len(addedTasks)),
+		zap.Int("failed", len(req.NIDs)-len(addedTasks)),
+	)
 
 	success(c, gin.H{
 		"addedCount": len(addedTasks),
@@ -307,7 +401,7 @@ func (h *ServerHandler) AddDownloadTask(c *gin.Context) {
 func (h *ServerHandler) GetAllTasks(c *gin.Context) {
 	tasks, err := h.repo.GetAllDownloadTasks()
 	if err != nil {
-		logger.Error("API 获取下载任务失败", zap.Error(err))
+		logger.Error("API 获取下载任务失败", errorField(err))
 		fail(c, 500, err.Error())
 		return
 	}
@@ -328,7 +422,7 @@ func (h *ServerHandler) ResumeTask(c *gin.Context) {
 	logger.Info("API 触发恢复下载任务", zap.String("taskId", taskID))
 	err := h.downManager.ResumeTask(taskID)
 	if err != nil {
-		logger.Error("API 恢复下载任务失败", zap.String("taskId", taskID), zap.Error(err))
+		logger.Error("API 恢复下载任务失败", zap.String("taskId", taskID), errorField(err))
 		fail(c, 500, err.Error())
 		return
 	}
@@ -340,7 +434,7 @@ func (h *ServerHandler) DeleteTask(c *gin.Context) {
 	taskID := c.Param("id")
 	logger.Info("API 触发移入回收站下载任务", zap.String("taskId", taskID))
 	if err := h.downManager.SoftDeleteTask(taskID); err != nil {
-		logger.Error("API 移入回收站失败", zap.String("taskId", taskID), zap.Error(err))
+		logger.Error("API 移入回收站失败", zap.String("taskId", taskID), errorField(err))
 		fail(c, 500, err.Error())
 		return
 	}
@@ -354,7 +448,7 @@ func (h *ServerHandler) ClearDownloadTasks(c *gin.Context) {
 		var req struct {
 			Scope string `json:"scope"`
 		}
-		_ = c.ShouldBindJSON(&req)
+		bindJSONOptional(c, &req)
 		scope = strings.TrimSpace(req.Scope)
 	}
 	if scope == "" {
@@ -364,7 +458,7 @@ func (h *ServerHandler) ClearDownloadTasks(c *gin.Context) {
 	logger.Info("API 接收到一键清除下载任务记录请求（不删除本地文件）", zap.String("scope", scope))
 	cleared, err := h.downManager.ClearTaskRecords(scope)
 	if err != nil {
-		logger.Warn("API 一键清除下载任务记录失败", zap.String("scope", scope), zap.Error(err))
+		logger.Warn("API 一键清除下载任务记录失败", zap.String("scope", scope), errorField(err))
 		fail(c, 400, err.Error())
 		return
 	}
@@ -379,7 +473,7 @@ func (h *ServerHandler) TriggerLocalScan(c *gin.Context) {
 	var req struct {
 		DirPath string `json:"dirPath"`
 	}
-	c.ShouldBindJSON(&req)
+	bindJSONOptional(c, &req)
 
 	cfg := config.GetConfig()
 	dirPath := req.DirPath
@@ -390,7 +484,7 @@ func (h *ServerHandler) TriggerLocalScan(c *gin.Context) {
 
 	res, err := h.localScanner.ScanDirectory(dirPath)
 	if err != nil {
-		logger.Error("API 本地目录扫描执行失败", zap.String("dirPath", dirPath), zap.Error(err))
+		logger.Error("API 本地目录扫描执行失败", zap.String("dirPath", dirPath), errorField(err))
 		fail(c, 500, "本地目录扫描失败: "+err.Error())
 		return
 	}
@@ -427,7 +521,7 @@ func (h *ServerHandler) StartCrawl(c *gin.Context) {
 		ProductID        string `json:"productId"`
 		UseICSLiteEngine *bool  `json:"useIcsLiteEngine"`
 	}
-	c.ShouldBindJSON(&req)
+	bindJSONOptional(c, &req)
 	if req.UseICSLiteEngine != nil {
 		config.SetUseICSLiteEngine(h.repo, *req.UseICSLiteEngine)
 	}
@@ -444,7 +538,13 @@ func (h *ServerHandler) StartCrawl(c *gin.Context) {
 	if req.CategoryID != "" || req.LineID != "" || req.Series != "" || req.ProductID != "" {
 		err := h.crawlerEngine.StartScopedCrawl(req.CategoryID, req.LineID, req.Series, req.ProductID, onLog, onProgress)
 		if err != nil {
-			logger.Warn("API 启动定向爬取失败", zap.Error(err))
+			logger.Warn("API 启动定向爬取失败",
+				zap.String("categoryId", req.CategoryID),
+				zap.String("lineId", req.LineID),
+				zap.String("series", req.Series),
+				zap.String("productId", req.ProductID),
+				errorField(err),
+			)
 			fail(c, 400, err.Error())
 			return
 		}
@@ -454,7 +554,7 @@ func (h *ServerHandler) StartCrawl(c *gin.Context) {
 
 	err := h.crawlerEngine.StartFullCrawl(onLog, onProgress)
 	if err != nil {
-		logger.Warn("API 启动全量爬取失败", zap.Error(err))
+		logger.Warn("API 启动全量爬取失败", errorField(err))
 		fail(c, 400, err.Error())
 		return
 	}
@@ -473,7 +573,7 @@ func (h *ServerHandler) ContinueCrawl(c *gin.Context) {
 	logger.Info("API 接收到断点继续爬取请求")
 	onLog, onProgress := h.crawlerCallbacks()
 	if err := h.crawlerEngine.Continue(onLog, onProgress); err != nil {
-		logger.Warn("API 继续爬取失败", zap.Error(err))
+		logger.Warn("API 继续爬取失败", errorField(err))
 		fail(c, 400, err.Error())
 		return
 	}
@@ -486,7 +586,7 @@ func (h *ServerHandler) SetCrawlEngineMode(c *gin.Context) {
 		UseICSLiteEngine bool `json:"useIcsLiteEngine"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	config.SetUseICSLiteEngine(h.repo, req.UseICSLiteEngine)
@@ -530,7 +630,7 @@ func (h *ServerHandler) StartCategorySync(c *gin.Context) {
 	}
 	logger.Info("API 接收到手动触发产品分类树同步请求")
 	logger.SafeGo("manual-category-sync", func() {
-		h.catCrawler.SyncAllCategoriesAndProducts(func(st crawler.CategorySyncStatus) {
+		if err := h.catCrawler.SyncAllCategoriesAndProducts(func(st crawler.CategorySyncStatus) {
 			h.hub.Broadcast(map[string]interface{}{
 				"type": "CATEGORY_SYNC_PROGRESS",
 				"data": st,
@@ -540,7 +640,9 @@ func (h *ServerHandler) StartCategorySync(c *gin.Context) {
 				"type": "CATEGORY_SYNC_FINISHED",
 				"data": st,
 			})
-		})
+		}); err != nil {
+			logger.Warn("API 手动触发的产品分类树同步失败", errorField(err))
+		}
 	})
 	success(c, "已启动产品分类树同步")
 }
@@ -548,23 +650,23 @@ func (h *ServerHandler) StartCategorySync(c *gin.Context) {
 // UpdateSettings 更新配置 (下载目录已锁死，前端传参将被忽略)
 func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 	var req struct {
-		MaxConcurrent      int    `json:"maxConcurrent"`
-		FileThreads        int    `json:"fileThreads"`
-		CrawlerThreads     int    `json:"crawlerThreads"`
-		RequestDelayMs     int    `json:"requestDelayMs"`
-		CustomCookie       string `json:"customCookie"`
-		AutoSyncCategories bool   `json:"autoSyncCategories"`
-		LogLevel           string `json:"logLevel"`
-		RateLimitKBps      *int   `json:"rateLimitKbps"`
-		EnableCPUThrottle  *bool  `json:"enableCpuThrottle"`
-		AutoExtractZip     *bool  `json:"autoExtractZip"`
-		RemainOriginZip    *bool  `json:"remainOriginZip"`
-		CompatICSLitePort  *bool  `json:"compatIcsLitePort"`
+		MaxConcurrent      int     `json:"maxConcurrent"`
+		FileThreads        int     `json:"fileThreads"`
+		CrawlerThreads     int     `json:"crawlerThreads"`
+		RequestDelayMs     int     `json:"requestDelayMs"`
+		CustomCookie       string  `json:"customCookie"`
+		AutoSyncCategories bool    `json:"autoSyncCategories"`
+		LogLevel           string  `json:"logLevel"`
+		RateLimitKBps      *int    `json:"rateLimitKbps"`
+		EnableCPUThrottle  *bool   `json:"enableCpuThrottle"`
+		AutoExtractZip     *bool   `json:"autoExtractZip"`
+		RemainOriginZip    *bool   `json:"remainOriginZip"`
+		CompatICSLitePort  *bool   `json:"compatIcsLitePort"`
 		CustomWSOrigins    *string `json:"customWsOrigins"`
 		UseICSLiteEngine   *bool   `json:"useIcsLiteEngine"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		logger.Warn("API 更新配置失败: 参数解析错误", zap.Error(err))
+		logger.Warn("API 更新配置失败: 参数解析错误", errorField(err))
 		fail(c, 400, "参数格式错误")
 		return
 	}
@@ -572,7 +674,13 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 		zap.Int("maxConcurrent", req.MaxConcurrent),
 		zap.Int("fileThreads", req.FileThreads),
 		zap.Int("crawlerThreads", req.CrawlerThreads),
+		zap.Int("requestDelayMs", req.RequestDelayMs),
 		zap.String("logLevel", req.LogLevel),
+		zap.Bool("autoSyncCategories", req.AutoSyncCategories),
+		zap.Bool("customCookieProvided", req.CustomCookie != ""),
+		zap.Bool("rateLimitProvided", req.RateLimitKBps != nil),
+		zap.Bool("compatICSLitePortProvided", req.CompatICSLitePort != nil),
+		zap.Bool("useICSLiteEngineProvided", req.UseICSLiteEngine != nil),
 	)
 	config.UpdateConfig(h.repo, req.MaxConcurrent, req.RequestDelayMs, req.CustomCookie, req.AutoSyncCategories, req.LogLevel, req.FileThreads, req.CrawlerThreads)
 
@@ -616,10 +724,12 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 	if h.compatServer != nil {
 		if compatPort && !h.compatServer.IsRunning() {
 			if err := h.compatServer.Start(); err != nil {
-				logger.Warn("启动 51299 兼容服务失败", zap.Error(err))
+				logger.Warn("启动 51299 兼容服务失败", errorField(err))
 			}
 		} else if !compatPort && h.compatServer.IsRunning() {
-			_ = h.compatServer.Stop(c.Request.Context())
+			if err := h.compatServer.Stop(c.Request.Context()); err != nil {
+				logger.Warn("停止 51299 兼容服务失败", errorField(err))
+			}
 		}
 	}
 	success(c, config.GetConfig())
@@ -629,6 +739,12 @@ func (h *ServerHandler) UpdateSettings(c *gin.Context) {
 func (h *ServerHandler) HandleWebSocket(c *gin.Context) {
 	conn, err := h.wsUpgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
+		logger.Warn("WebSocket 握手升级失败",
+			zap.String("remoteAddr", c.Request.RemoteAddr),
+			zap.String("clientIp", c.ClientIP()),
+			zap.String("origin", c.Request.Header.Get("Origin")),
+			errorField(err),
+		)
 		return
 	}
 
@@ -640,10 +756,19 @@ func (h *ServerHandler) HandleWebSocket(c *gin.Context) {
 
 	h.hub.mu.Lock()
 	h.hub.clients[client] = true
+	onlineClients := len(h.hub.clients)
 	h.hub.mu.Unlock()
 
-	go client.WritePump()
-	go client.ReadPump()
+	logger.Info("WebSocket 客户端已连接",
+		zap.String("remoteAddr", client.remoteAddr()),
+		zap.String("clientIp", c.ClientIP()),
+		zap.String("origin", c.Request.Header.Get("Origin")),
+		zap.Int("onlineClients", onlineClients),
+	)
+
+	// 客户端读写泵使用 SafeGo，确保单个连接的 Panic 被捕获并记录，而不是终止整个进程
+	logger.SafeGo("ws-client-writepump", client.WritePump)
+	logger.SafeGo("ws-client-readpump", client.ReadPump)
 }
 
 func (h *ServerHandler) BroadcastCategorySyncProgress(st crawler.CategorySyncStatus) {
@@ -682,8 +807,10 @@ func (h *ServerHandler) Shutdown(c *gin.Context) {
 			select {
 			case h.quitChan <- os.Interrupt:
 			default:
+				logger.Warn("优雅停机信号未发送：主进程退出通道已满（可能已触发过停机）")
 			}
 		} else {
+			logger.Warn("优雅停机信号通道未初始化，直接退出进程")
 			os.Exit(0)
 		}
 	})
@@ -694,7 +821,7 @@ func (h *ServerHandler) OpenFolder(c *gin.Context) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	bindJSONOptional(c, &req)
 	targetPath := strings.TrimSpace(req.Path)
 	cfg := config.GetConfig()
 
@@ -721,7 +848,7 @@ func (h *ServerHandler) OpenFolder(c *gin.Context) {
 			}
 		}
 		if !allowed {
-			fail(c, 403, "仅允许打开程序下载目录或数据目录内的路径")
+			failWithFields(c, 403, "仅允许打开程序下载目录或数据目录内的路径", zap.String("targetPath", targetPath))
 			return
 		}
 	}
@@ -733,7 +860,9 @@ func (h *ServerHandler) OpenFolder(c *gin.Context) {
 		parentDir := filepath.Dir(targetPath)
 		if pFi, pErr := os.Stat(parentDir); pErr == nil && pFi.IsDir() {
 			if runtime.GOOS == "windows" {
-				_ = exec.Command("explorer.exe", parentDir).Start()
+				if startErr := exec.Command("explorer.exe", parentDir).Start(); startErr != nil {
+					logger.Warn("打开父目录失败（资源管理器启动错误）", zap.String("path", parentDir), errorField(startErr))
+				}
 				success(c, gin.H{"opened": parentDir, "message": "目标文件不存在，已打开所在父目录"})
 				return
 			}
@@ -742,7 +871,9 @@ func (h *ServerHandler) OpenFolder(c *gin.Context) {
 		if cfg.DownloadDir != "" {
 			if dFi, dErr := os.Stat(cfg.DownloadDir); dErr == nil && dFi.IsDir() {
 				if runtime.GOOS == "windows" {
-					_ = exec.Command("explorer.exe", cfg.DownloadDir).Start()
+					if startErr := exec.Command("explorer.exe", cfg.DownloadDir).Start(); startErr != nil {
+						logger.Warn("打开下载保存目录失败（资源管理器启动错误）", zap.String("path", cfg.DownloadDir), errorField(startErr))
+					}
 					success(c, gin.H{"opened": cfg.DownloadDir, "message": "已打开下载保存目录"})
 					return
 				}
@@ -761,16 +892,20 @@ func (h *ServerHandler) OpenFolder(c *gin.Context) {
 			cmd = exec.Command("explorer.exe", "/select,", targetPath)
 		}
 		if err := cmd.Start(); err != nil {
-			logger.Error("打开 Windows 资源管理器失败", zap.String("path", targetPath), zap.Error(err))
+			logger.Error("打开 Windows 资源管理器失败", zap.String("path", targetPath), errorField(err))
 			fail(c, 500, fmt.Sprintf("打开资源管理器失败: %v", err))
 			return
 		}
 		success(c, gin.H{"opened": targetPath, "message": "已在资源管理器中打开"})
 		return
 	} else if runtime.GOOS == "darwin" {
-		_ = exec.Command("open", "-R", targetPath).Start()
+		if startErr := exec.Command("open", "-R", targetPath).Start(); startErr != nil {
+			logger.Warn("打开 Finder 失败", zap.String("path", targetPath), errorField(startErr))
+		}
 	} else {
-		_ = exec.Command("xdg-open", filepath.Dir(targetPath)).Start()
+		if startErr := exec.Command("xdg-open", filepath.Dir(targetPath)).Start(); startErr != nil {
+			logger.Warn("打开系统文件管理器失败", zap.String("path", filepath.Dir(targetPath)), errorField(startErr))
+		}
 	}
 
 	success(c, gin.H{"opened": targetPath, "message": "已在资源管理器中打开"})

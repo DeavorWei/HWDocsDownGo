@@ -31,7 +31,10 @@ func deriveMachineKey() []byte {
 func EncryptSecret(plaintext string) (result string, err error) {
 	defer func() {
 		if err != nil {
-			logger.Error("AES 凭据加密失败", zap.Error(err))
+			logger.Error("AES 凭据加密失败",
+				zap.Int("plaintextBytes", len(plaintext)),
+				zap.Error(err),
+			)
 		}
 	}()
 	if plaintext == "" {
@@ -60,7 +63,10 @@ func EncryptSecret(plaintext string) (result string, err error) {
 func DecryptSecret(ciphertext string) (plain string, err error) {
 	defer func() {
 		if err != nil {
-			logger.Error("AES 凭据解密失败", zap.Error(err))
+			logger.Error("AES 凭据解密失败",
+				zap.Int("ciphertextBytes", len(ciphertext)),
+				zap.Error(err),
+			)
 		}
 	}()
 	if ciphertext == "" {

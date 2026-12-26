@@ -55,6 +55,7 @@ func ResolveDataRootDir() string {
 	}
 	exePath, err := os.Executable()
 	if err != nil {
+		logger.Warn("无法获取可执行文件路径，回退到当前工作目录的数据目录", zap.Error(err))
 		return cwdRoot
 	}
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
@@ -93,7 +94,9 @@ func InitConfig(repo *store.Repository) Config {
 	if abs, err := filepath.Abs(defaultDownloadDir); err == nil {
 		defaultDownloadDir = abs
 	}
-	os.MkdirAll(defaultDownloadDir, 0755)
+	if err := os.MkdirAll(defaultDownloadDir, 0755); err != nil {
+		logger.Warn("创建默认下载目录失败", zap.String("downloadDir", defaultDownloadDir), zap.Error(err))
+	}
 
 	dbPath := filepath.Join(dataRootDir, "hwdocs.db")
 	if abs, err := filepath.Abs(dbPath); err == nil {
@@ -108,6 +111,8 @@ func InitConfig(repo *store.Repository) Config {
 	rawCookie := repo.GetSetting("custom_cookie", "")
 	if dec, err := auth.DecryptSecret(rawCookie); err == nil {
 		rawCookie = dec
+	} else if rawCookie != "" {
+		logger.Warn("解密已保存的 custom_cookie 失败，按原值加载，请重新保存 Cookie", zap.Error(err))
 	}
 
 	cfg := &Config{
@@ -131,6 +136,14 @@ func InitConfig(repo *store.Repository) Config {
 	}
 
 	GlobalConfig = cfg
+	logger.Debug("系统配置初始化完成",
+		zap.String("dataRootDir", dataRootDir),
+		zap.String("downloadDir", cfg.DownloadDir),
+		zap.String("dbPath", cfg.DBPath),
+		zap.String("logLevel", cfg.LogLevel),
+		zap.Bool("hasCustomCookie", strings.TrimSpace(cfg.CustomCookie) != ""),
+		zap.Bool("autoSyncCategories", cfg.AutoSyncCategories),
+	)
 	return *cfg
 }
 
@@ -142,6 +155,8 @@ func getIntSetting(repo *store.Repository, key string, defaultVal int) int {
 	if v, err := strconv.Atoi(str); err == nil && v > 0 {
 		return v
 	}
+	logger.Warn("系统配置项不是有效正整数，回退为默认值",
+		zap.String("key", key), zap.String("value", str), zap.Int("default", defaultVal))
 	return defaultVal
 }
 
@@ -153,6 +168,8 @@ func getNonNegIntSetting(repo *store.Repository, key string, defaultVal int) int
 	if v, err := strconv.Atoi(str); err == nil && v >= 0 {
 		return v
 	}
+	logger.Warn("系统配置项不是有效非负整数，回退为默认值",
+		zap.String("key", key), zap.String("value", str), zap.Int("default", defaultVal))
 	return defaultVal
 }
 
@@ -161,7 +178,27 @@ func getBoolSetting(repo *store.Repository, key string, defaultVal bool) bool {
 	if str == "" {
 		return defaultVal
 	}
-	return str == "1" || str == "true"
+	switch str {
+	case "1", "true":
+		return true
+	case "0", "false":
+		return false
+	default:
+		logger.Warn("系统配置项不是有效布尔值，按 false 处理",
+			zap.String("key", key), zap.String("value", str), zap.Bool("default", defaultVal))
+		return false
+	}
+}
+
+// persistSetting 持久化单个配置项并记录失败上下文；配置读取失败/写库失败是排查配置不生效的关键线索。
+func persistSetting(repo *store.Repository, key, value string) {
+	if repo == nil {
+		logger.Warn("持久化配置时仓储为空，已跳过", zap.String("key", key))
+		return
+	}
+	if err := repo.SetSetting(key, value); err != nil {
+		logger.Error("持久化系统配置项失败", zap.String("key", key), zap.Error(err))
+	}
 }
 
 // GetConfig 获取当前系统配置的快照副本 (值拷贝，杜绝多协程并发读写 Data Race)
@@ -180,47 +217,48 @@ func UpdateConfig(repo *store.Repository, maxConcurrent, delayMs int, cookie str
 	defer configLock.Unlock()
 
 	if GlobalConfig == nil {
+		logger.Warn("系统配置尚未初始化，忽略配置更新请求")
 		return
 	}
 
 	if maxConcurrent > 0 {
 		GlobalConfig.MaxConcurrent = maxConcurrent
-		repo.SetSetting("max_concurrent", strconv.Itoa(maxConcurrent))
+		persistSetting(repo, "max_concurrent", strconv.Itoa(maxConcurrent))
 	}
 	if fileThreads >= 1 && fileThreads <= 32 {
 		GlobalConfig.FileThreads = fileThreads
-		repo.SetSetting("file_threads", strconv.Itoa(fileThreads))
+		persistSetting(repo, "file_threads", strconv.Itoa(fileThreads))
 	}
 	if crawlerThreads >= 1 && crawlerThreads <= 32 {
 		GlobalConfig.CrawlerThreads = crawlerThreads
-		repo.SetSetting("crawler_threads", strconv.Itoa(crawlerThreads))
+		persistSetting(repo, "crawler_threads", strconv.Itoa(crawlerThreads))
 	}
 	if delayMs >= 0 {
 		GlobalConfig.RequestDelayMs = delayMs
-		repo.SetSetting("request_delay_ms", strconv.Itoa(delayMs))
+		persistSetting(repo, "request_delay_ms", strconv.Itoa(delayMs))
 	}
 	GlobalConfig.CustomCookie = cookie
 	if cookie == "" {
-		repo.SetSetting("custom_cookie", "")
+		persistSetting(repo, "custom_cookie", "")
 	} else if enc, err := auth.EncryptSecret(cookie); err == nil {
-		repo.SetSetting("custom_cookie", enc)
+		persistSetting(repo, "custom_cookie", enc)
 	} else {
 		logger.Error("加密 custom_cookie 失败，拒绝明文落盘并保留原有持久化值", zap.Error(err))
 	}
 
 	GlobalConfig.AutoSyncCategories = autoSync
 	if autoSync {
-		repo.SetSetting("auto_sync_categories", "true")
+		persistSetting(repo, "auto_sync_categories", "true")
 	} else {
-		repo.SetSetting("auto_sync_categories", "false")
+		persistSetting(repo, "auto_sync_categories", "false")
 	}
 
 	if logLevel != "" {
 		GlobalConfig.LogLevel = strings.ToLower(logLevel)
-		repo.SetSetting("log_level", GlobalConfig.LogLevel)
+		persistSetting(repo, "log_level", GlobalConfig.LogLevel)
 		logger.SetLevel(GlobalConfig.LogLevel)
 	}
-	logger.Debug("系统基础配置已持久化",
+	logger.Info("系统基础配置已更新并持久化",
 		zap.Int("maxConcurrent", GlobalConfig.MaxConcurrent),
 		zap.Int("fileThreads", GlobalConfig.FileThreads),
 		zap.Int("crawlerThreads", GlobalConfig.CrawlerThreads),
@@ -238,29 +276,30 @@ func UpdateExtendedSettings(repo *store.Repository, rateLimitKBps int, enableCPU
 	defer configLock.Unlock()
 
 	if GlobalConfig == nil {
+		logger.Warn("系统配置尚未初始化，忽略扩展配置更新请求")
 		return
 	}
 	if rateLimitKBps < 0 {
 		rateLimitKBps = 0
 	}
 	GlobalConfig.RateLimitKBps = rateLimitKBps
-	repo.SetSetting("rate_limit_kbps", strconv.Itoa(rateLimitKBps))
+	persistSetting(repo, "rate_limit_kbps", strconv.Itoa(rateLimitKBps))
 
 	GlobalConfig.EnableCPUThrottle = enableCPUThrottle
-	repo.SetSetting("enable_cpu_throttle", strconv.FormatBool(enableCPUThrottle))
+	persistSetting(repo, "enable_cpu_throttle", strconv.FormatBool(enableCPUThrottle))
 
 	GlobalConfig.AutoExtractZip = autoExtractZip
-	repo.SetSetting("auto_extract_zip", strconv.FormatBool(autoExtractZip))
+	persistSetting(repo, "auto_extract_zip", strconv.FormatBool(autoExtractZip))
 
 	GlobalConfig.RemainOriginZip = remainOriginZip
-	repo.SetSetting("remain_origin_zip", strconv.FormatBool(remainOriginZip))
+	persistSetting(repo, "remain_origin_zip", strconv.FormatBool(remainOriginZip))
 
 	GlobalConfig.CompatICSLitePort = compatICSLitePort
-	repo.SetSetting("compat_icslite_port", strconv.FormatBool(compatICSLitePort))
+	persistSetting(repo, "compat_icslite_port", strconv.FormatBool(compatICSLitePort))
 
 	GlobalConfig.CustomWSOrigins = strings.TrimSpace(customWSOrigins)
-	repo.SetSetting("custom_ws_origins", GlobalConfig.CustomWSOrigins)
-	logger.Debug("系统扩展配置已持久化",
+	persistSetting(repo, "custom_ws_origins", GlobalConfig.CustomWSOrigins)
+	logger.Info("系统扩展配置已更新并持久化",
 		zap.Int("rateLimitKbps", rateLimitKBps),
 		zap.Bool("enableCpuThrottle", enableCPUThrottle),
 		zap.Bool("autoExtractZip", autoExtractZip),
@@ -279,8 +318,9 @@ func SetUseICSLiteEngine(repo *store.Repository, enabled bool) {
 		GlobalConfig.UseICSLiteEngine = enabled
 	}
 	if repo != nil {
-		repo.SetSetting("crawler_use_icslite_engine", strconv.FormatBool(enabled))
+		persistSetting(repo, "crawler_use_icslite_engine", strconv.FormatBool(enabled))
 	}
+	logger.Info("爬虫引擎开关已更新", zap.Bool("useICSLiteEngine", enabled))
 }
 
 // SplitCustomWSOrigins 解析逗号或分号分隔的自定义 WS Origin 主机列表

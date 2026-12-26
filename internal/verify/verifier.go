@@ -55,7 +55,12 @@ func (v *Verifier) VerifyFile(filePath, sigPath string) VerifyResult {
 		signer, err := VerifyCMSDetachedFile(filePath, sigPath, nil, v.CRL)
 		if err != nil {
 			code := classifyVerifyErrorCode(err)
-			logger.Warn("CMS 数字签名校验失败", zap.String("filePath", filePath), zap.String("errorCode", code), zap.Error(err))
+			logger.Warn("CMS 数字签名校验失败",
+				zap.String("filePath", filePath),
+				zap.String("sigPath", sigPath),
+				zap.String("errorCode", code),
+				zap.Error(err),
+			)
 			return VerifyResult{Valid: false, Format: "cms", ErrorCode: code, Message: err.Error()}
 		}
 		logger.Info("CMS 数字签名校验通过", zap.String("filePath", filePath), zap.String("signer", signer))
@@ -64,7 +69,12 @@ func (v *Verifier) VerifyFile(filePath, sigPath string) VerifyResult {
 		signer, err := VerifyPGPDetachedFile(filePath, sigPath, nil)
 		if err != nil {
 			code := classifyVerifyErrorCode(err)
-			logger.Warn("OpenPGP 分离签名校验失败", zap.String("filePath", filePath), zap.String("errorCode", code), zap.Error(err))
+			logger.Warn("OpenPGP 分离签名校验失败",
+				zap.String("filePath", filePath),
+				zap.String("sigPath", sigPath),
+				zap.String("errorCode", code),
+				zap.Error(err),
+			)
 			return VerifyResult{Valid: false, Format: "pgp", ErrorCode: code, Message: err.Error()}
 		}
 		logger.Info("OpenPGP 分离签名校验通过", zap.String("filePath", filePath), zap.String("signer", signer))

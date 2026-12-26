@@ -70,23 +70,24 @@ func isRangeUnsupportedError(err error) bool {
 }
 
 type DownloadTaskRunner struct {
-	task              *store.DownloadTask
-	repo              *store.Repository
-	docCrawler        *crawler.DocCrawler
-	authProvider      crawler.AuthProvider
-	tlsConfigProvider func(host string) *tls.Config
-	verifier          *verify.Verifier
-	rateLimiter       *RateLimiter
-	cpuMonitor        *CPUMonitor
-	onExtractComplete func(dir string)
-	smoother          *SpeedSmoother
-	ctx               context.Context
-	cancel            context.CancelFunc
-	suppressEvents    atomic.Bool
-	onProgress        func(event ProgressEvent)
-	downloadDir       string
-	maxRetries        int
-	retryBackoff      time.Duration
+	task                  *store.DownloadTask
+	repo                  *store.Repository
+	docCrawler            *crawler.DocCrawler
+	authProvider          crawler.AuthProvider
+	tlsConfigProvider     func(host string) *tls.Config
+	verifier              *verify.Verifier
+	rateLimiter           *RateLimiter
+	cpuMonitor            *CPUMonitor
+	onExtractComplete     func(dir string)
+	smoother              *SpeedSmoother
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	suppressEvents        atomic.Bool
+	progressPersistWarned atomic.Bool
+	onProgress            func(event ProgressEvent)
+	downloadDir           string
+	maxRetries            int
+	retryBackoff          time.Duration
 }
 
 func NewTaskRunner(
@@ -230,6 +231,12 @@ func (r *DownloadTaskRunner) checkDiskSpace(dir string, neededBytes int64) error
 	}
 	freeBytes, err := diskFreeBytesFunc(dir)
 	if err != nil || freeBytes == 0 {
+		logger.Warn("磁盘可用空间检测不可用，跳过空间预检",
+			zap.String("taskId", r.task.ID),
+			zap.String("dir", dir),
+			zap.Uint64("freeBytes", freeBytes),
+			zap.String("error", safeErrForLog(err)),
+		)
 		return nil
 	}
 	if freeBytes < uint64(neededBytes) {
@@ -264,7 +271,13 @@ func (r *DownloadTaskRunner) persistFallbackURL(fbURL string) {
 	r.task.ErrorCode = ""
 	r.task.RedirectURL = ""
 	if r.repo != nil {
-		_ = r.repo.CreateDownloadTask(r.task)
+		if err := r.repo.CreateDownloadTask(r.task); err != nil {
+			logger.Warn("回退下载直链后持久化任务失败",
+				zap.String("taskId", r.task.ID),
+				zap.String("fallback", safeURLForLog(fbURL)),
+				zap.Error(err),
+			)
+		}
 	}
 }
 
@@ -304,22 +317,30 @@ func (r *DownloadTaskRunner) Run() error {
 			targetDir = cleanTarget
 		}
 	}
-	_ = os.MkdirAll(targetDir, 0755)
+	if mkErr := os.MkdirAll(targetDir, 0755); mkErr != nil {
+		logger.Warn("创建下载目标目录失败", zap.String("taskId", r.task.ID), zap.String("targetDir", targetDir), zap.Error(mkErr))
+	}
 	uniqueName := fmt.Sprintf("[%s]%s", r.task.DocNID, fileName)
 	finalPath := filepath.Join(targetDir, uniqueName)
 	tempPath := finalPath + ".tmp"
 	r.task.FileName = fileName
 	r.task.SavePath = finalPath
 	r.task.DownloadURL = downloadURL
-	_ = r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, r.task.Progress, r.task.SpeedKBps, r.task.Status, r.task.ErrorMsg, finalPath, fileName)
+	if err := r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, r.task.Progress, r.task.SpeedKBps, r.task.Status, r.task.ErrorMsg, finalPath, fileName); err != nil {
+		logger.Warn("下载开始时保存任务路径与状态失败", zap.String("taskId", r.task.ID), zap.String("savePath", finalPath), zap.Error(err))
+	}
 
 	// 检查并清理已有伪 HTML 登录网页文件或 0 字节损坏文件
 	if !r.isHTMLDocumentAllowed() {
 		if _, statErr := os.Stat(finalPath); statErr == nil {
 			if isBad, reason := isFileCorruptedOrAuthHtml(finalPath); isBad {
 				logger.Warn("检测到历史伪 HTML 登录文件，已自动清理", zap.String("finalPath", finalPath), zap.String("reason", reason))
-				_ = os.Remove(finalPath)
-				r.repo.UpdateDocDownloaded(r.task.DocNID, 0, "")
+				if rmErr := os.Remove(finalPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					logger.Warn("清理历史伪 HTML 登录文件失败", zap.String("taskId", r.task.ID), zap.String("finalPath", finalPath), zap.Error(rmErr))
+				}
+				if uErr := r.repo.UpdateDocDownloaded(r.task.DocNID, 0, ""); uErr != nil {
+					logger.Warn("清理伪 HTML 登录文件后重置文档下载状态失败", zap.String("taskId", r.task.ID), zap.String("docNid", r.task.DocNID), zap.Error(uErr))
+				}
 			}
 		}
 	}
@@ -339,14 +360,18 @@ func (r *DownloadTaskRunner) Run() error {
 		totalBytes, supportsRange, probeMeta, probeTransportErr := r.probeRangeSupport(downloadURL)
 		if probeMeta.SHA256 != "" && strings.TrimSpace(r.task.SHA256) == "" {
 			r.task.SHA256 = probeMeta.SHA256
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+			if dErr := r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus); dErr != nil {
+				logger.Warn("探测获得 SHA-256 后保存任务诊断信息失败", zap.String("taskId", r.task.ID), zap.Error(dErr))
+			}
 		}
 		if probeMeta.FileName != "" {
 			newFinal := r.adoptFileNameForFinalPath(finalPath, probeMeta.FileName)
 			if newFinal != finalPath {
 				finalPath = newFinal
 				tempPath = finalPath + ".tmp"
-				_ = r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, r.task.Progress, r.task.SpeedKBps, r.task.Status, r.task.ErrorMsg, finalPath, r.task.FileName)
+				if uErr := r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, r.task.Progress, r.task.SpeedKBps, r.task.Status, r.task.ErrorMsg, finalPath, r.task.FileName); uErr != nil {
+					logger.Warn("采纳响应头文件名后保存任务路径失败", zap.String("taskId", r.task.ID), zap.String("savePath", finalPath), zap.Error(uErr))
+				}
 			}
 		}
 		logger.Debug("完成下载源 Range 分片探测",
@@ -361,7 +386,7 @@ func (r *DownloadTaskRunner) Run() error {
 		// 仅在 HOUP 节点发生传输层 IO 错误时回退官网下载直链并持久化 URL
 		if probeTransportErr && r.ctx.Err() == nil && ClassifyDownloadSource(downloadURL, "") == "houp" {
 			if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
-				logger.Warn("HOUP 节点探测发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
+				logger.Warn("HOUP 节点探测发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", safeURLForLog(fbURL)))
 				_ = os.Remove(tempPath)
 				RemoveChunkState(tempPath)
 				r.persistFallbackURL(fbURL)
@@ -379,7 +404,7 @@ func (r *DownloadTaskRunner) Run() error {
 			err := r.downloadMultiThread(downloadURL, tempPath, finalPath, totalBytes, fileThreads)
 			if err != nil && r.ctx.Err() == nil {
 				if isRangeUnsupportedError(err) {
-					logger.Warn("服务器分片响应不满足 Range 协议，自动回退单流下载", zap.String("taskId", r.task.ID), zap.Error(err))
+					logger.Warn("服务器分片响应不满足 Range 协议，自动回退单流下载", zap.String("taskId", r.task.ID), zap.String("error", safeErrForLog(err)))
 					r.task.Status = int(StatusDownloading)
 					r.task.ErrorMsg = ""
 					r.task.ErrorCode = ""
@@ -387,7 +412,7 @@ func (r *DownloadTaskRunner) Run() error {
 				}
 				if err != nil && r.ctx.Err() == nil && isTransportError(err) && ClassifyDownloadSource(downloadURL, "") == "houp" {
 					if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
-						logger.Warn("HOUP 节点下载发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
+						logger.Warn("HOUP 节点下载发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", safeURLForLog(fbURL)))
 						_ = os.Remove(tempPath)
 						RemoveChunkState(tempPath)
 						r.persistFallbackURL(fbURL)
@@ -409,7 +434,7 @@ func (r *DownloadTaskRunner) Run() error {
 	err := r.downloadSingleThread(downloadURL, tempPath, finalPath)
 	if err != nil && r.ctx.Err() == nil && isTransportError(err) && ClassifyDownloadSource(downloadURL, "") == "houp" {
 		if fbURL, ok := BuildHOUPFallbackURL(downloadURL); ok {
-			logger.Warn("HOUP 节点下载发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", fbURL))
+			logger.Warn("HOUP 节点下载发生传输错误，自动回退官网下载直链", zap.String("taskId", r.task.ID), zap.String("fallback", safeURLForLog(fbURL)))
 			_ = os.Remove(tempPath)
 			RemoveChunkState(tempPath)
 			r.persistFallbackURL(fbURL)
@@ -595,6 +620,14 @@ func (r *DownloadTaskRunner) probeRangeSupport(downloadURL string) (totalBytes i
 			headMeta := ExtractDownloadHeaders(headResp, *headRedirects)
 			_, _ = io.Copy(io.Discard, io.LimitReader(headResp.Body, 4096))
 			headResp.Body.Close()
+			logger.Debug("Range 分片探测 HEAD 响应",
+				zap.String("taskId", r.task.ID),
+				zap.String("url", safeURLForLog(downloadURL)),
+				zap.Int("status", headResp.StatusCode),
+				zap.Bool("supportsRange", headMeta.SupportsRange),
+				zap.Int64("totalBytes", headMeta.TotalSize),
+				zap.Bool("hasExplicitErrCode", headMeta.ErrInfo.HasExplicitErrCode),
+			)
 
 			if headMeta.ErrInfo.HasExplicitErrCode || headResp.StatusCode == http.StatusUnauthorized || headResp.StatusCode == http.StatusForbidden {
 				return 0, false, headMeta, false
@@ -606,6 +639,11 @@ func (r *DownloadTaskRunner) probeRangeSupport(downloadURL string) (totalBytes i
 		} else if r.ctx.Err() == nil && !strings.Contains(headErr.Error(), "AUTH_REQUIRED") {
 			// HEAD 网络错误时继续回退尝试一次 GET Range=0-0，若同样发生传输错误则返回 isTransportErr=true
 			isTransportErr = true
+			logger.Debug("Range 分片探测 HEAD 请求失败，回退 GET Range=0-0",
+				zap.String("taskId", r.task.ID),
+				zap.String("url", safeURLForLog(downloadURL)),
+				zap.String("error", safeErrForLog(headErr)),
+			)
 		} else {
 			return 0, false, DownloadHeaderMeta{}, false
 		}
@@ -625,12 +663,25 @@ func (r *DownloadTaskRunner) probeRangeSupport(downloadURL string) (totalBytes i
 		if r.ctx.Err() != nil || strings.Contains(err.Error(), "AUTH_REQUIRED") {
 			return 0, false, hdrMeta, false
 		}
+		logger.Debug("Range 分片探测 GET 请求失败",
+			zap.String("taskId", r.task.ID),
+			zap.String("url", safeURLForLog(downloadURL)),
+			zap.String("error", safeErrForLog(err)),
+		)
 		return 0, false, hdrMeta, true
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	getMeta := ExtractDownloadHeaders(resp, *getRedirects)
+	logger.Debug("Range 分片探测 GET 响应",
+		zap.String("taskId", r.task.ID),
+		zap.String("url", safeURLForLog(downloadURL)),
+		zap.Int("status", resp.StatusCode),
+		zap.String("contentRange", resp.Header.Get("Content-Range")),
+		zap.Bool("supportsRange", getMeta.SupportsRange),
+		zap.Int64("totalBytes", getMeta.TotalSize),
+	)
 	if getMeta.FileName == "" && hdrMeta.FileName != "" {
 		getMeta.FileName = hdrMeta.FileName
 	}
@@ -651,13 +702,23 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 
 	// 加载或初始化分片断点续传状态 (.info 原子持久化)
 	chunkState := LoadChunkState(tempPath, downloadURL, totalBytes)
+	var chunkSaveWarned atomic.Bool
+	saveChunkState := func() {
+		if saveErr := chunkState.SaveAtomic(tempPath); saveErr != nil && chunkSaveWarned.CompareAndSwap(false, true) {
+			logger.Warn("持久化分片续传状态失败，后续写盘失败将不再重复告警",
+				zap.String("taskId", r.task.ID),
+				zap.String("infoPath", ChunkInfoPath(tempPath)),
+				zap.Error(saveErr),
+			)
+		}
+	}
 	if chunkState == nil {
 		// 预分配前先校验目标磁盘可用空间
 		if diskErr := r.checkDiskSpace(filepath.Dir(tempPath), totalBytes); diskErr != nil {
 			var de *downloadError
 			if errors.As(diskErr, &de) && de.errCode != "" {
 				r.task.ErrorCode = de.errCode
-				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, r.task.VerifyStatus)
+				r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, r.task.VerifyStatus)
 			}
 			r.fail(diskErr.Error())
 			return diskErr
@@ -665,12 +726,14 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		// 预先创建并调整临时文件大小
 		file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_RDWR, 0644)
 		if err != nil {
+			logger.Error("创建下载临时文件失败", zap.String("taskId", r.task.ID), zap.String("tempPath", tempPath), zap.Int64("totalBytes", totalBytes), zap.Error(err))
 			r.fail(fmt.Sprintf("创建临时文件失败: %v", err))
 			return err
 		}
 		if err := file.Truncate(totalBytes); err != nil {
 			file.Close()
 			_ = os.Remove(tempPath)
+			logger.Error("预分配下载临时文件空间失败", zap.String("taskId", r.task.ID), zap.String("tempPath", tempPath), zap.Int64("totalBytes", totalBytes), zap.Error(err))
 			r.fail(fmt.Sprintf("预分配文件空间失败: %v", err))
 			return err
 		}
@@ -685,7 +748,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 			chunkSize = totalBytes
 		}
 		chunkState = BuildChunkPlan(downloadURL, totalBytes, chunkSize)
-		_ = chunkState.SaveAtomic(tempPath)
+		saveChunkState()
 	}
 
 	var downloadedBytes int64 = chunkState.TotalDownloaded()
@@ -699,7 +762,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	// 进度与速度统计定时器 + 2s 周期性原子刷新 .info
 	stopTicker := make(chan struct{})
 	tickerDone := make(chan struct{})
-	go func() {
+	logger.SafeGo("chunk-progress-"+r.task.ID, func() {
 		defer close(tickerDone)
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
@@ -727,12 +790,12 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 					lastBytes = current
 				}
 				if now.Sub(lastSave) >= 2*time.Second {
-					_ = chunkState.SaveAtomic(tempPath)
+					saveChunkState()
 					lastSave = now
 				}
 			}
 		}
-	}()
+	})
 
 	sharedTransport := &http.Transport{
 		Proxy:                 proxy.GlobalProxyFunc,
@@ -771,7 +834,8 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		}
 
 		wg.Add(1)
-		go func(chunkIdx int, origStart, origEnd, already int64) {
+		chunkIdx, origStart, origEnd, already := ch.Index, ch.Start, ch.End, ch.Downloaded
+		logger.SafeGo(fmt.Sprintf("chunk-worker-%s-%d", r.task.ID, chunkIdx), func() {
 			defer wg.Done()
 			select {
 			case workerSem <- struct{}{}:
@@ -806,7 +870,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 				curStart := origStart + chunkDownloaded
 				if curStart > origEnd {
 					chunkState.UpdateChunkProgress(chunkIdx, expectedChunkLen, true)
-					_ = chunkState.SaveAtomic(tempPath)
+					saveChunkState()
 					return
 				}
 
@@ -870,9 +934,11 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 					if attempt < maxRetries {
 						logger.Warn("分片请求网络异常，准备重试",
 							zap.String("taskId", r.task.ID),
+							zap.String("url", safeURLForLog(downloadURL)),
 							zap.Int("chunk", chunkIdx),
 							zap.Int("attempt", attempt+1),
-							zap.Error(doErr),
+							zap.Int("maxRetries", maxRetries),
+							zap.String("error", safeErrForLog(doErr)),
 						)
 						continue
 					}
@@ -947,9 +1013,11 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 					if attempt < maxRetries {
 						logger.Warn("分片请求收到瞬态服务错误，准备重试",
 							zap.String("taskId", r.task.ID),
+							zap.String("url", safeURLForLog(downloadURL)),
 							zap.Int("chunk", chunkIdx),
 							zap.Int("status", resp.StatusCode),
 							zap.Int("attempt", attempt+1),
+							zap.Int("maxRetries", maxRetries),
 						)
 						continue
 					}
@@ -1121,11 +1189,11 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 							// 【P1 防静默截断】：仅当实际写入字节数精确等于分片预期长度时才标记 Done=true
 							if chunkDownloaded == expectedChunkLen {
 								chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, true)
-								_ = chunkState.SaveAtomic(tempPath)
+								saveChunkState()
 								return
 							}
 							chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
-							_ = chunkState.SaveAtomic(tempPath)
+							saveChunkState()
 							if attempt < maxRetries {
 								logger.Warn("分片提前 EOF 截断，将从已落盘位置续传重试",
 									zap.String("taskId", r.task.ID),
@@ -1133,6 +1201,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 									zap.Int64("got", chunkDownloaded),
 									zap.Int64("want", expectedChunkLen),
 									zap.Int("attempt", attempt+1),
+									zap.Int("maxRetries", maxRetries),
 								)
 								needRetry = true
 								break
@@ -1149,16 +1218,18 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 							return
 						}
 						chunkState.UpdateChunkProgress(chunkIdx, chunkDownloaded, false)
-						_ = chunkState.SaveAtomic(tempPath)
+						saveChunkState()
 						if ctx.Err() != nil {
 							return
 						}
 						if attempt < maxRetries {
 							logger.Warn("分片读取中断，将从已落盘位置续传重试",
 								zap.String("taskId", r.task.ID),
+								zap.String("url", safeURLForLog(downloadURL)),
 								zap.Int("chunk", chunkIdx),
 								zap.Int("attempt", attempt+1),
-								zap.Error(rErr),
+								zap.Int("maxRetries", maxRetries),
+								zap.String("error", safeErrForLog(rErr)),
 							)
 							needRetry = true
 							break
@@ -1181,13 +1252,13 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 					return
 				}
 			}
-		}(ch.Index, ch.Start, ch.End, ch.Downloaded)
+		})
 	}
 
 	wg.Wait()
 	close(stopTicker)
 	<-tickerDone
-	_ = chunkState.SaveAtomic(tempPath)
+	saveChunkState()
 
 	diagMu.Lock()
 	if diagSHA256 != "" {
@@ -1216,7 +1287,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 			r.task.ErrorCode = de.errCode
 		}
 		if r.task.ErrorCode != "" || r.task.SHA256 != "" {
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+			r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
 		}
 		r.fail(err.Error())
 		return err
@@ -1240,18 +1311,21 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 		r.notifyProgress(0)
 		actualSHA, ok, vErr := verifyFileSHA256(tempPath, expectedSHA)
 		if vErr != nil || !ok {
+			if vErr != nil {
+				logger.Warn("计算已落盘文件 SHA-256 失败", zap.String("taskId", r.task.ID), zap.String("path", tempPath), zap.Error(vErr))
+			}
 			_ = os.Remove(tempPath)
 			RemoveChunkState(tempPath)
 			r.task.DownloadedBytes = 0
 			r.task.VerifyStatus = "failed"
 			r.task.ErrorCode = "SHA256_MISMATCH"
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, actualSHA, "failed")
+			r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, actualSHA, "failed")
 			r.fail(fmt.Sprintf("文件 SHA-256 校验失败: 预期 %s, 实际 %s", expectedSHA, actualSHA))
 			return &downloadError{msg: "SHA-256 校验失败", errCode: "SHA256_MISMATCH"}
 		}
 		r.task.SHA256 = actualSHA
 		r.task.VerifyStatus = "verified"
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, "", "", actualSHA, "verified")
+		r.saveDiagnostics("", "", actualSHA, "verified")
 		logger.Info("文件 SHA-256 完整性校验通过", zap.String("taskId", r.task.ID), zap.String("sha256", actualSHA))
 	}
 
@@ -1263,6 +1337,7 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	// 重命名为正式文件并清理续传元数据
 	_ = os.Remove(finalPath)
 	if err := os.Rename(tempPath, finalPath); err != nil {
+		logger.Error("重命名临时文件为正式文件失败", zap.String("taskId", r.task.ID), zap.String("tempPath", tempPath), zap.String("finalPath", finalPath), zap.Error(err))
 		r.fail(fmt.Sprintf("重命名文件失败: %v", err))
 		return err
 	}
@@ -1273,13 +1348,18 @@ func (r *DownloadTaskRunner) downloadMultiThread(downloadURL, tempPath, finalPat
 	r.task.Progress = 100.0
 	r.task.DownloadedBytes = totalBytes
 	r.task.SpeedKBps = 0
-	r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName)
-	r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath)
+	if err := r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName); err != nil {
+		logger.Error("多线程下载完成后保存已完成状态失败", zap.String("taskId", r.task.ID), zap.String("savePath", finalPath), zap.Error(err))
+	}
+	if err := r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath); err != nil {
+		logger.Warn("多线程下载完成后更新文档已下载状态失败", zap.String("taskId", r.task.ID), zap.String("docNid", r.task.DocNID), zap.Error(err))
+	}
 	r.maybeAutoVerify(downloadURL, finalPath)
 	r.maybeAutoExtract(finalPath)
 
 	r.notifyProgress(0)
 	logger.Info("多线程文档下载完成",
+		zap.String("taskId", r.task.ID),
 		zap.String("docName", r.task.DocName),
 		zap.String("savePath", finalPath),
 		zap.Int("threads", numThreads),
@@ -1341,8 +1421,10 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 			if attempt < maxRetries {
 				logger.Warn("单流下载连接异常，准备重试",
 					zap.String("taskId", r.task.ID),
+					zap.String("url", safeURLForLog(downloadURL)),
 					zap.Int("attempt", attempt+1),
-					zap.Error(err),
+					zap.Int("maxRetries", maxRetries),
+					zap.String("error", safeErrForLog(err)),
 				)
 				continue
 			}
@@ -1357,23 +1439,23 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 		}
 		if hdrMeta.SHA256 != "" {
 			r.task.SHA256 = hdrMeta.SHA256
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+			r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
 		} else if resp.StatusCode == http.StatusOK && r.task.SHA256 != "" {
 			r.task.SHA256 = ""
 			r.task.VerifyStatus = ""
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, "", "")
+			r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, "", "")
 		}
 		if hdrMeta.ErrInfo.HasExplicitErrCode {
 			resp.Body.Close()
 			_ = os.Remove(tempPath)
 			r.task.ErrorCode = hdrMeta.ErrInfo.ErrCode
 			r.task.RedirectURL = hdrMeta.ErrInfo.RedirectURL
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
+			r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, r.task.VerifyStatus)
 			logger.Warn("下载响应头返回官方诊断错误码",
 				zap.String("taskId", r.task.ID),
 				zap.String("errCode", hdrMeta.ErrInfo.ErrCode),
 				zap.String("message", hdrMeta.ErrInfo.Message),
-				zap.String("redirectUrl", hdrMeta.ErrInfo.RedirectURL),
+				zap.String("redirectUrl", safeURLForLog(hdrMeta.ErrInfo.RedirectURL)),
 			)
 			r.fail(hdrMeta.ErrInfo.Message)
 			return &downloadError{
@@ -1394,7 +1476,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 				errMsg = MapErrorCodeMessage(houpCode, "", "")
 			}
 			r.task.ErrorCode = errCode
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+			r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 			r.fail(errMsg)
 			return &downloadError{msg: errMsg, errCode: errCode}
 		}
@@ -1404,14 +1486,16 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 			if attempt < maxRetries {
 				logger.Warn("单流下载收到瞬态服务错误，准备重试",
 					zap.String("taskId", r.task.ID),
+					zap.String("url", safeURLForLog(downloadURL)),
 					zap.Int("status", resp.StatusCode),
 					zap.Int("attempt", attempt+1),
+					zap.Int("maxRetries", maxRetries),
 				)
 				continue
 			}
 			errMsg := fmt.Sprintf("HTTP 响应错误: %d", resp.StatusCode)
 			r.task.ErrorCode = strconv.Itoa(resp.StatusCode)
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+			r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 			r.fail(errMsg)
 			return &downloadError{msg: errMsg, errCode: r.task.ErrorCode}
 		}
@@ -1425,7 +1509,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 				_ = os.Remove(tempPath)
 				errMsg := fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason)
 				r.task.ErrorCode = "401"
-				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 				r.fail(errMsg)
 				return &downloadError{msg: errMsg, errCode: "401"}
 			}
@@ -1439,7 +1523,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 			if diskErr := r.checkDiskSpace(filepath.Dir(tempPath), totalBytes-existingBytes); diskErr != nil {
 				resp.Body.Close()
 				r.task.ErrorCode = "01"
-				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 				r.fail(diskErr.Error())
 				return diskErr
 			}
@@ -1450,7 +1534,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 			if diskErr := r.checkDiskSpace(filepath.Dir(tempPath), totalBytes); diskErr != nil {
 				resp.Body.Close()
 				r.task.ErrorCode = "01"
-				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 				r.fail(diskErr.Error())
 				return diskErr
 			}
@@ -1460,13 +1544,14 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 			_ = os.Remove(tempPath)
 			errMsg := fmt.Sprintf("HTTP 响应错误: %d", resp.StatusCode)
 			r.task.ErrorCode = strconv.Itoa(resp.StatusCode)
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+			r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 			r.fail(errMsg)
 			return &downloadError{msg: errMsg, errCode: r.task.ErrorCode}
 		}
 
 		if openErr != nil {
 			resp.Body.Close()
+			logger.Error("打开本地下载文件失败", zap.String("taskId", r.task.ID), zap.String("tempPath", tempPath), zap.Int("httpStatus", resp.StatusCode), zap.Error(openErr))
 			r.fail(fmt.Sprintf("打开本地文件失败: %v", openErr))
 			return openErr
 		}
@@ -1518,7 +1603,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 						_ = os.Remove(tempPath)
 						errMsg := fmt.Sprintf("下载失败：该文档需要华为账号登录权限 (%s，请录入有效 Cookie)", reason)
 						r.task.ErrorCode = "401"
-						_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+						r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 						r.fail(errMsg)
 						return &downloadError{msg: errMsg, errCode: "401"}
 					}
@@ -1528,7 +1613,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 					file.Close()
 					resp.Body.Close()
 					r.task.ErrorCode = "01"
-					_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+					r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 					r.fail(fmt.Sprintf("写入磁盘失败: %v", writeErr))
 					return &downloadError{msg: fmt.Sprintf("写入磁盘失败: %v", writeErr), errCode: "01", cause: writeErr}
 				}
@@ -1561,6 +1646,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 								zap.Int64("got", downloadedSoFar),
 								zap.Int64("want", r.task.TotalBytes),
 								zap.Int("attempt", attempt+1),
+								zap.Int("maxRetries", maxRetries),
 							)
 							needRetry = true
 							break
@@ -1568,7 +1654,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 						_ = os.Remove(tempPath)
 						errMsg := fmt.Sprintf("文件下载不完整: 预期 %d 字节, 实际获得 %d 字节", r.task.TotalBytes, downloadedSoFar)
 						r.task.ErrorCode = "99"
-						_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+						r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 						r.fail(errMsg)
 						return &downloadError{msg: errMsg, errCode: "99", transportErr: true}
 					}
@@ -1581,14 +1667,16 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 				if attempt < maxRetries {
 					logger.Warn("单流下载读取中断，准备断点续传重试",
 						zap.String("taskId", r.task.ID),
+						zap.String("url", safeURLForLog(downloadURL)),
 						zap.Int("attempt", attempt+1),
-						zap.Error(readErr),
+						zap.Int("maxRetries", maxRetries),
+						zap.String("error", safeErrForLog(readErr)),
 					)
 					needRetry = true
 					break
 				}
 				r.task.ErrorCode = "99"
-				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, "", r.task.SHA256, "")
+				r.saveDiagnostics(r.task.ErrorCode, "", r.task.SHA256, "")
 				r.fail(fmt.Sprintf("下载中断: %v", readErr))
 				return &downloadError{msg: fmt.Sprintf("下载中断: %v", readErr), errCode: "99", transportErr: true, cause: readErr}
 			}
@@ -1624,18 +1712,21 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 		r.notifyProgress(0)
 		actualSHA, ok, vErr := verifyFileSHA256(tempPath, expectedSHA)
 		if vErr != nil || !ok {
+			if vErr != nil {
+				logger.Warn("计算已落盘文件 SHA-256 失败", zap.String("taskId", r.task.ID), zap.String("path", tempPath), zap.Error(vErr))
+			}
 			_ = os.Remove(tempPath)
 			RemoveChunkState(tempPath)
 			r.task.DownloadedBytes = 0
 			r.task.VerifyStatus = "failed"
 			r.task.ErrorCode = "SHA256_MISMATCH"
-			_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, actualSHA, "failed")
+			r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, actualSHA, "failed")
 			r.fail(fmt.Sprintf("文件 SHA-256 校验失败: 预期 %s, 实际 %s", expectedSHA, actualSHA))
 			return &downloadError{msg: "SHA-256 校验失败", errCode: "SHA256_MISMATCH"}
 		}
 		r.task.SHA256 = actualSHA
 		r.task.VerifyStatus = "verified"
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, "", "", actualSHA, "verified")
+		r.saveDiagnostics("", "", actualSHA, "verified")
 		logger.Info("文件 SHA-256 完整性校验通过", zap.String("taskId", r.task.ID), zap.String("sha256", actualSHA))
 	}
 
@@ -1647,6 +1738,7 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 	// 重命名为正式文件
 	_ = os.Remove(finalPath)
 	if err := os.Rename(tempPath, finalPath); err != nil {
+		logger.Error("重命名临时文件为正式文件失败", zap.String("taskId", r.task.ID), zap.String("tempPath", tempPath), zap.String("finalPath", finalPath), zap.Error(err))
 		r.fail(fmt.Sprintf("重命名文件失败: %v", err))
 		return err
 	}
@@ -1655,13 +1747,18 @@ func (r *DownloadTaskRunner) downloadSingleThread(downloadURL, tempPath, finalPa
 	r.task.Status = int(StatusCompleted)
 	r.task.Progress = 100.0
 	r.task.SpeedKBps = 0
-	r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName)
-	r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath)
+	if err := r.repo.UpdateDownloadTaskProgress(r.task.ID, totalBytes, totalBytes, 100.0, 0, int(StatusCompleted), "", finalPath, r.task.FileName); err != nil {
+		logger.Error("下载完成后保存已完成状态失败", zap.String("taskId", r.task.ID), zap.String("savePath", finalPath), zap.Error(err))
+	}
+	if err := r.repo.UpdateDocDownloaded(r.task.DocNID, 1, finalPath); err != nil {
+		logger.Warn("下载完成后更新文档已下载状态失败", zap.String("taskId", r.task.ID), zap.String("docNid", r.task.DocNID), zap.Error(err))
+	}
 	r.maybeAutoVerify(downloadURL, finalPath)
 	r.maybeAutoExtract(finalPath)
 
 	r.notifyProgress(0)
 	logger.Info("文档下载完成",
+		zap.String("taskId", r.task.ID),
 		zap.String("docName", r.task.DocName),
 		zap.String("savePath", finalPath),
 		zap.Int64("bytes", totalBytes),
@@ -1689,28 +1786,59 @@ func (r *DownloadTaskRunner) downloadSidecarWithRetry(sigURL, sigPath string) er
 		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, sigURL, nil)
 		if err != nil {
 			lastErr = err
+			logger.Debug("创建签名文件下载请求失败",
+				zap.String("taskId", r.task.ID),
+				zap.String("url", safeURLForLog(sigURL)),
+				zap.Int("attempt", attempt+1),
+				zap.String("error", safeErrForLog(err)),
+			)
 			continue
 		}
 		r.applyHeaders(req)
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
+			logger.Debug("签名文件下载请求失败",
+				zap.String("taskId", r.task.ID),
+				zap.String("url", safeURLForLog(sigURL)),
+				zap.Int("attempt", attempt+1),
+				zap.String("error", safeErrForLog(err)),
+			)
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			logger.Debug("签名文件下载返回非 200 响应",
+				zap.String("taskId", r.task.ID),
+				zap.String("url", safeURLForLog(sigURL)),
+				zap.Int("status", resp.StatusCode),
+				zap.Int("attempt", attempt+1),
+			)
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 		resp.Body.Close()
 		if readErr != nil || len(data) == 0 {
 			lastErr = fmt.Errorf("签名文件为空或读取失败: %v", readErr)
+			logger.Debug("签名文件为空或读取失败",
+				zap.String("taskId", r.task.ID),
+				zap.String("url", safeURLForLog(sigURL)),
+				zap.Int("attempt", attempt+1),
+				zap.Int("bytes", len(data)),
+				zap.String("error", safeErrForLog(readErr)),
+			)
 			continue
 		}
 		if wErr := os.WriteFile(sigPath, data, 0644); wErr != nil {
 			_ = os.Remove(sigPath)
 			lastErr = wErr
+			logger.Debug("写入签名文件失败",
+				zap.String("taskId", r.task.ID),
+				zap.String("sigPath", sigPath),
+				zap.Int("attempt", attempt+1),
+				zap.Error(wErr),
+			)
 			continue
 		}
 		return nil
@@ -1752,7 +1880,7 @@ func (r *DownloadTaskRunner) maybeAutoVerify(downloadURL, finalPath string) {
 			if rmErr := os.Remove(staleSig); rmErr != nil && !os.IsNotExist(rmErr) {
 				r.task.VerifyStatus = "failed"
 				r.task.ErrorCode = verify.ErrCodeSigDelete
-				_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
+				r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
 				logger.Warn("清理旧签名文件失败", zap.String("taskId", r.task.ID), zap.String("sigPath", staleSig), zap.Error(rmErr))
 				return
 			}
@@ -1761,24 +1889,38 @@ func (r *DownloadTaskRunner) maybeAutoVerify(downloadURL, finalPath string) {
 
 	// 优先拉取 CMS (.p7s)，若不可用回退拉取 OpenPGP (.asc)；全部失败报 20004
 	var sigPath string
+	var cmsErr, pgpErr error
 	if cmsURL != "" {
 		cand := finalPath + ".p7s"
 		if err := r.downloadSidecarWithRetry(cmsURL, cand); err == nil {
 			sigPath = cand
+		} else {
+			cmsErr = err
 		}
 	}
 	if sigPath == "" && pgpURL != "" {
 		cand := finalPath + ".asc"
 		if err := r.downloadSidecarWithRetry(pgpURL, cand); err == nil {
 			sigPath = cand
+		} else {
+			pgpErr = err
 		}
 	}
 
 	if sigPath == "" {
 		r.task.VerifyStatus = "failed"
 		r.task.ErrorCode = verify.ErrCodeSigDownload
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
-		logger.Warn("下载完成后自动获取签名文件失败", zap.String("taskId", r.task.ID), zap.String("errorCode", r.task.ErrorCode))
+		if dErr := r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed"); dErr != nil {
+			logger.Warn("保存签名文件下载失败诊断信息出错", zap.String("taskId", r.task.ID), zap.Error(dErr))
+		}
+		logger.Warn("下载完成后自动获取签名文件失败",
+			zap.String("taskId", r.task.ID),
+			zap.String("errorCode", r.task.ErrorCode),
+			zap.String("cmsUrl", safeURLForLog(cmsURL)),
+			zap.String("cmsError", safeErrForLog(cmsErr)),
+			zap.String("pgpUrl", safeURLForLog(pgpURL)),
+			zap.String("pgpError", safeErrForLog(pgpErr)),
+		)
 		return
 	}
 
@@ -1786,7 +1928,7 @@ func (r *DownloadTaskRunner) maybeAutoVerify(downloadURL, finalPath string) {
 	if res.Valid {
 		r.task.VerifyStatus = "verified"
 		r.task.ErrorCode = ""
-		_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, "", r.task.RedirectURL, r.task.SHA256, "verified")
+		r.saveDiagnostics("", r.task.RedirectURL, r.task.SHA256, "verified")
 		logger.Info("下载后自动数字签名校验通过", zap.String("taskId", r.task.ID), zap.String("format", res.Format), zap.String("signer", res.Signer))
 		return
 	}
@@ -1795,7 +1937,7 @@ func (r *DownloadTaskRunner) maybeAutoVerify(downloadURL, finalPath string) {
 	if r.task.ErrorCode == "" {
 		r.task.ErrorCode = verify.ErrCodeSigInvalid
 	}
-	_ = r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
+	r.saveDiagnostics(r.task.ErrorCode, r.task.RedirectURL, r.task.SHA256, "failed")
 	logger.Warn("下载后自动数字签名校验未通过",
 		zap.String("taskId", r.task.ID),
 		zap.String("errorCode", r.task.ErrorCode),
@@ -1812,6 +1954,7 @@ func (r *DownloadTaskRunner) maybeAutoExtract(finalPath string) {
 		extracted, err := ExtractZipExpectFile(finalPath, filepath.Dir(finalPath), placePath)
 		if err != nil {
 			logger.Warn("按 PlacePath 定向解压目标文件失败（按 ICSLite 语义中止，不回退全量解压）",
+				zap.String("taskId", r.task.ID),
 				zap.String("path", finalPath),
 				zap.String("placePath", placePath),
 				zap.Error(err),
@@ -1819,12 +1962,17 @@ func (r *DownloadTaskRunner) maybeAutoExtract(finalPath string) {
 			return
 		}
 		r.task.UnzipPath = extracted
-		_ = r.repo.UpdateDownloadTaskUnzipPath(r.task.ID, extracted)
-		if !cfg.RemainOriginZip {
-			_ = os.Remove(finalPath)
+		if uErr := r.repo.UpdateDownloadTaskUnzipPath(r.task.ID, extracted); uErr != nil {
+			logger.Warn("保存定向解压结果路径失败", zap.String("taskId", r.task.ID), zap.String("extracted", extracted), zap.Error(uErr))
 		}
-		logger.Info("按 PlacePath 定向解压完成", zap.String("extracted", extracted))
+		if !cfg.RemainOriginZip {
+			if rmErr := os.Remove(finalPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				logger.Warn("定向解压后删除原始压缩包失败", zap.String("taskId", r.task.ID), zap.String("path", finalPath), zap.Error(rmErr))
+			}
+		}
+		logger.Info("按 PlacePath 定向解压完成", zap.String("taskId", r.task.ID), zap.String("extracted", extracted))
 		if r.onExtractComplete != nil {
+			logger.Debug("定向解压完成，触发解压完成回调", zap.String("taskId", r.task.ID), zap.String("dir", filepath.Dir(finalPath)))
 			r.onExtractComplete(filepath.Dir(finalPath))
 		}
 		return
@@ -1838,16 +1986,21 @@ func (r *DownloadTaskRunner) maybeAutoExtract(finalPath string) {
 	}
 	unzipDir := strings.TrimSuffix(finalPath, filepath.Ext(finalPath))
 	if err := ExtractZipSafe(finalPath, unzipDir); err != nil {
-		logger.Warn("下载后自动解压失败", zap.String("path", finalPath), zap.Error(err))
+		logger.Warn("下载后自动解压失败", zap.String("taskId", r.task.ID), zap.String("path", finalPath), zap.Error(err))
 		return
 	}
 	r.task.UnzipPath = unzipDir
-	_ = r.repo.UpdateDownloadTaskUnzipPath(r.task.ID, unzipDir)
-	if !cfg.RemainOriginZip && ext == ".zip" {
-		_ = os.Remove(finalPath)
+	if uErr := r.repo.UpdateDownloadTaskUnzipPath(r.task.ID, unzipDir); uErr != nil {
+		logger.Warn("保存自动解压结果路径失败", zap.String("taskId", r.task.ID), zap.String("unzipDir", unzipDir), zap.Error(uErr))
 	}
-	logger.Info("下载后自动解压完成", zap.String("unzipDir", unzipDir))
+	if !cfg.RemainOriginZip && ext == ".zip" {
+		if rmErr := os.Remove(finalPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			logger.Warn("自动解压后删除原始压缩包失败", zap.String("taskId", r.task.ID), zap.String("path", finalPath), zap.Error(rmErr))
+		}
+	}
+	logger.Info("下载后自动解压完成", zap.String("taskId", r.task.ID), zap.String("unzipDir", unzipDir))
 	if r.onExtractComplete != nil {
+		logger.Debug("自动解压完成，触发解压完成回调", zap.String("taskId", r.task.ID), zap.String("dir", filepath.Dir(finalPath)))
 		r.onExtractComplete(filepath.Dir(finalPath))
 	}
 }
@@ -1892,7 +2045,13 @@ func (r *DownloadTaskRunner) notifyProgress(speedKBps float64) {
 	r.task.SpeedKBps = speedKBps
 
 	// 存库
-	r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, progress, speedKBps, r.task.Status, r.task.ErrorMsg, r.task.SavePath, r.task.FileName)
+	if err := r.repo.UpdateDownloadTaskProgress(r.task.ID, r.task.DownloadedBytes, r.task.TotalBytes, progress, speedKBps, r.task.Status, r.task.ErrorMsg, r.task.SavePath, r.task.FileName); err != nil && r.progressPersistWarned.CompareAndSwap(false, true) {
+		logger.Warn("保存下载进度到数据库失败，后续进度写库失败不再重复告警",
+			zap.String("taskId", r.task.ID),
+			zap.Int("status", r.task.Status),
+			zap.Error(err),
+		)
+	}
 
 	if r.onProgress != nil {
 		r.onProgress(ProgressEvent{
@@ -1924,7 +2083,7 @@ func (r *DownloadTaskRunner) fail(msg string) {
 		zap.String("taskId", r.task.ID),
 		zap.String("docNid", r.task.DocNID),
 		zap.String("docName", r.task.DocName),
-		zap.String("error", msg),
+		zap.String("error", redactURLQueries(msg)),
 	)
 	r.notifyProgress(0)
 }
@@ -1932,6 +2091,19 @@ func (r *DownloadTaskRunner) fail(msg string) {
 func (r *DownloadTaskRunner) pause() {
 	r.task.Status = int(StatusPaused)
 	r.notifyProgress(0)
+}
+
+// saveDiagnostics 持久化下载诊断信息（错误码 / 重定向 / SHA256 / 验签状态）。
+// 写库失败时记录上下文，但不改变下载流程的既有继续/失败语义。
+func (r *DownloadTaskRunner) saveDiagnostics(errCode, redirectURL, sha256Hex, verifyStatus string) {
+	if err := r.repo.UpdateDownloadTaskDiagnostics(r.task.ID, errCode, redirectURL, sha256Hex, verifyStatus); err != nil {
+		logger.Warn("保存下载任务诊断信息失败",
+			zap.String("taskId", r.task.ID),
+			zap.String("errCode", errCode),
+			zap.String("verifyStatus", verifyStatus),
+			zap.Error(err),
+		)
+	}
 }
 
 // sanitizeFileName 安全清洗文件名 (先截取文件名 Base 消除路径穿越，再过滤非法字符及 Windows 系统保留设备名)

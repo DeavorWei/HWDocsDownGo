@@ -56,7 +56,7 @@ func (h *ServerHandler) StartAuthLogin(c *gin.Context) {
 		Lang       string `json:"lang"`
 		OpenWindow bool   `json:"openWindow"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	bindJSONOptional(c, &req)
 	if req.OpenWindow && h.uniportalAuth.IsInteractiveLoginPending() {
 		fail(c, 409, "已有华为账号登录窗口正在进行，请先完成或关闭该窗口")
 		return
@@ -82,7 +82,7 @@ func (h *ServerHandler) StartAuthLogin(c *gin.Context) {
 			return
 		case errors.Is(startErr, auth.ErrNoLoginBrowser):
 			if oErr := auth.OpenLoginWindow(loginURL); oErr != nil {
-				logger.Warn("打开系统浏览器登录窗口失败", zap.Error(oErr))
+				logger.Warn("打开系统浏览器登录窗口失败", errorField(oErr))
 				warning = "未找到 Edge/Chrome，且无法自动拉起系统浏览器，请手动打开登录链接并粘贴 mtoken"
 			} else {
 				opened = true
@@ -90,7 +90,7 @@ func (h *ServerHandler) StartAuthLogin(c *gin.Context) {
 			}
 			h.uniportalAuth.SetLoginError(warning)
 		default:
-			logger.Warn("启动内嵌登录窗口失败", zap.Error(startErr))
+			logger.Warn("启动内嵌登录窗口失败", errorField(startErr))
 			fail(c, 500, "启动登录窗口失败: "+startErr.Error())
 			return
 		}
@@ -114,7 +114,7 @@ func (h *ServerHandler) AuthMTokenCallback(c *gin.Context) {
 		Nonce  string `json:"nonce"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	// 若提供 nonce，则执行严格一次性校验；仅本地手工录入允许省略 nonce
@@ -138,7 +138,9 @@ func (h *ServerHandler) AuthLogout(c *gin.Context) {
 		fail(c, 500, "认证模块未初始化")
 		return
 	}
-	_ = h.uniportalAuth.Logout(c.Request.Context())
+	if err := h.uniportalAuth.Logout(c.Request.Context()); err != nil {
+		logger.Warn("API 退出 Uniportal 登录失败", errorField(err))
+	}
 	success(c, h.uniportalAuth.GetStatus())
 }
 
@@ -182,7 +184,7 @@ func (h *ServerHandler) ToggleBrowserDLCompat(c *gin.Context) {
 		Enable bool `json:"enable"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	if req.Enable {
@@ -191,13 +193,21 @@ func (h *ServerHandler) ToggleBrowserDLCompat(c *gin.Context) {
 			return
 		}
 	} else {
-		_ = h.compatServer.Stop(c.Request.Context())
+		if err := h.compatServer.Stop(c.Request.Context()); err != nil {
+			logger.Warn("停止 51299 兼容监听失败", errorField(err))
+		}
 	}
-	success(c, gin.H{"compatRunning": h.compatServer.IsRunning()})
+	compatRunning := h.compatServer.IsRunning()
+	logger.Info("API 切换浏览器下载接管兼容服务", zap.Bool("enable", req.Enable), zap.Bool("compatRunning", compatRunning))
+	success(c, gin.H{"compatRunning": compatRunning})
 }
 
 func (h *ServerHandler) HandleBrowserDLWebSocket(c *gin.Context) {
 	if h.browserHandler == nil {
+		logger.Warn("浏览器下载接管 WebSocket 处理器未初始化，拒绝连接",
+			zap.String("path", c.Request.URL.Path),
+			zap.String("clientIp", c.ClientIP()),
+		)
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 		return
 	}
@@ -270,7 +280,7 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 	}
 	if c.Request.Body != nil {
 		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-			fail(c, 400, "请求参数格式错误")
+			failWithFields(c, 400, "请求参数格式错误", errorField(err))
 			return
 		}
 	}
@@ -285,7 +295,10 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 		return
 	}
 	if cnt <= 0 {
-		existing, _ := h.repo.ListOfflineQueueItems()
+		existing, listErr := h.repo.ListOfflineQueueItems()
+		if listErr != nil {
+			logger.Warn("API 读取离线队列暂存列表失败", errorField(listErr))
+		}
 		existing = h.refreshStagedRepeatedFlags(existing)
 		success(c, gin.H{
 			"count":   0,
@@ -310,12 +323,14 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 	now := time.Now()
 	var validItems []store.OfflineQueueItem
 	skipped := 0
+	invalidSkipped := 0
 	for _, item := range list {
 		rawURL := strings.TrimSpace(item.DownloadURL)
 		fileName := strings.TrimSpace(item.FileName)
 		// 对齐 ICSLite：要求文件名非空，且云端离线队列仅允许 HTTPS .huawei.com / .huawei.cn / .huawei.ru
 		if fileName == "" || !browserdl.IsAllowedOfflineDownloadURL(rawURL) {
 			skipped++
+			invalidSkipped++
 			continue
 		}
 		cleanOffering, offErr := browserdl.SanitizeOfferingDir(item.OfferingDir)
@@ -341,6 +356,9 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 
 	added := 0
 	staged := 0
+	enqueueFailed := 0
+	var firstEnqueueErr error
+	firstFailedFile := ""
 	if req.AutoEnqueue {
 		if h.downManager == nil {
 			fail(c, 500, "下载管理器未初始化")
@@ -355,6 +373,11 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 				enqueuedIDs = append(enqueuedIDs, it.ID)
 			} else {
 				skipped++
+				enqueueFailed++
+				if firstEnqueueErr == nil {
+					firstEnqueueErr = err
+					firstFailedFile = it.FileName
+				}
 				fallbackStage = append(fallbackStage, it)
 			}
 		}
@@ -386,14 +409,23 @@ func (h *ServerHandler) PullOfflineQueue(c *gin.Context) {
 		return
 	}
 	allStaged = h.refreshStagedRepeatedFlags(allStaged)
-	logger.Info("API 拉取云端离线下载队列完成",
+	summaryFields := []zap.Field{
 		zap.Int("remoteCount", cnt),
 		zap.Int("fetched", len(list)),
 		zap.Int("staged", staged),
 		zap.Int("added", added),
 		zap.Int("skipped", skipped),
+		zap.Int("invalidSkipped", invalidSkipped),
+		zap.Int("enqueueFailed", enqueueFailed),
 		zap.Bool("autoEnqueue", req.AutoEnqueue),
-	)
+	}
+	if firstEnqueueErr != nil {
+		summaryFields = append(summaryFields,
+			zap.String("firstFailedFile", firstFailedFile),
+			errorField(firstEnqueueErr),
+		)
+	}
+	logger.Info("API 拉取云端离线下载队列完成", summaryFields...)
 	success(c, gin.H{
 		"count":   cnt,
 		"total":   len(list),
@@ -413,7 +445,7 @@ func (h *ServerHandler) EnqueueOfflineQueueItems(c *gin.Context) {
 		IDs []string `json:"ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) == 0 {
-		fail(c, 400, "请至少选择一项要入队的离线下载条目")
+		failWithFields(c, 400, "请至少选择一项要入队的离线下载条目", errorField(err), zap.Int("requestedIds", len(req.IDs)))
 		return
 	}
 	items, err := h.repo.GetOfflineQueueItemsByIDs(req.IDs)
@@ -423,11 +455,16 @@ func (h *ServerHandler) EnqueueOfflineQueueItems(c *gin.Context) {
 	}
 	added := 0
 	skipped := 0
+	invalidSkipped := 0
+	enqueueFailed := 0
+	var firstEnqueueErr error
+	firstFailedFile := ""
 	var enqueuedIDs []string
 	for _, it := range items {
 		fileName := strings.TrimSpace(it.FileName)
 		if fileName == "" || !browserdl.IsAllowedOfflineDownloadURL(it.DownloadURL) {
 			skipped++
+			invalidSkipped++
 			continue
 		}
 		targetDir := resolveSafeOfferingTargetDir(it.OfferingDir)
@@ -436,6 +473,11 @@ func (h *ServerHandler) EnqueueOfflineQueueItems(c *gin.Context) {
 			enqueuedIDs = append(enqueuedIDs, it.ID)
 		} else {
 			skipped++
+			enqueueFailed++
+			if firstEnqueueErr == nil {
+				firstEnqueueErr = err
+				firstFailedFile = fileName
+			}
 		}
 	}
 	if len(enqueuedIDs) > 0 {
@@ -450,7 +492,21 @@ func (h *ServerHandler) EnqueueOfflineQueueItems(c *gin.Context) {
 		return
 	}
 	remaining = h.refreshStagedRepeatedFlags(remaining)
-	logger.Info("API 批量入队暂存离线任务完成", zap.Int("requested", len(req.IDs)), zap.Int("added", added), zap.Int("skipped", skipped))
+	enqueueFields := []zap.Field{
+		zap.Int("requested", len(req.IDs)),
+		zap.Int("found", len(items)),
+		zap.Int("added", added),
+		zap.Int("skipped", skipped),
+		zap.Int("invalidSkipped", invalidSkipped),
+		zap.Int("enqueueFailed", enqueueFailed),
+	}
+	if firstEnqueueErr != nil {
+		enqueueFields = append(enqueueFields,
+			zap.String("firstFailedFile", firstFailedFile),
+			errorField(firstEnqueueErr),
+		)
+	}
+	logger.Info("API 批量入队暂存离线任务完成", enqueueFields...)
 	success(c, gin.H{
 		"added":     added,
 		"skipped":   skipped,
@@ -464,7 +520,7 @@ func (h *ServerHandler) DeleteOfflineQueueItems(c *gin.Context) {
 		ClearAll bool     `json:"clearAll"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "请求参数格式错误")
+		failWithFields(c, 400, "请求参数格式错误", errorField(err))
 		return
 	}
 	var deleted int64
@@ -481,8 +537,16 @@ func (h *ServerHandler) DeleteOfflineQueueItems(c *gin.Context) {
 		fail(c, 500, err.Error())
 		return
 	}
-	remaining, _ := h.repo.ListOfflineQueueItems()
+	remaining, listErr := h.repo.ListOfflineQueueItems()
+	if listErr != nil {
+		logger.Warn("API 删除离线队列暂存条目后读取剩余列表失败", errorField(listErr))
+	}
 	remaining = h.refreshStagedRepeatedFlags(remaining)
+	logger.Info("API 删除离线队列暂存条目",
+		zap.Bool("clearAll", req.ClearAll),
+		zap.Int("requestedIds", len(req.IDs)),
+		zap.Int64("deleted", deleted),
+	)
 	success(c, gin.H{
 		"deleted":   deleted,
 		"remaining": remaining,
@@ -504,7 +568,7 @@ func (h *ServerHandler) RestoreTask(c *gin.Context) {
 	taskID := c.Param("id")
 	logger.Info("API 从回收站恢复下载任务", zap.String("taskId", taskID))
 	if err := h.downManager.RestoreTask(taskID); err != nil {
-		fail(c, 500, err.Error())
+		failWithFields(c, 500, err.Error(), zap.String("taskId", taskID), errorField(err))
 		return
 	}
 	success(c, true)
@@ -515,7 +579,7 @@ func (h *ServerHandler) PermanentDeleteTask(c *gin.Context) {
 	delFile := c.Query("deleteFile") == "1" || c.Query("deleteFile") == "true"
 	logger.Info("API 彻底删除下载任务", zap.String("taskId", taskID), zap.Bool("deleteLocalFile", delFile))
 	if err := h.downManager.PermanentDeleteTask(taskID, delFile); err != nil {
-		fail(c, 500, err.Error())
+		failWithFields(c, 500, err.Error(), zap.String("taskId", taskID), zap.Bool("deleteLocalFile", delFile), errorField(err))
 		return
 	}
 	success(c, true)

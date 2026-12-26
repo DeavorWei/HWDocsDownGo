@@ -6,6 +6,11 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
+
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 // DiffEntry TOC 变更条目
@@ -112,15 +117,21 @@ func zipEntrySHA256(zr *zip.Reader, assetPath string) ([32]byte, bool, bool) {
 	}
 	rc, err := f.Open()
 	if err != nil {
+		logger.Warn("计算目录条目内容哈希时打开条目失败，按内容未变更处理",
+			zap.String("asset", lookup), zap.Error(err))
 		return zero, false, false
 	}
 	defer rc.Close()
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(rc, maxAssetBytes+1))
 	if err != nil {
+		logger.Warn("读取目录条目内容哈希失败，按内容未变更处理",
+			zap.String("asset", lookup), zap.Error(err))
 		return zero, false, false
 	}
 	if n > maxAssetBytes {
+		logger.Warn("目录条目超过内容哈希上限，保守判定内容已变更",
+			zap.String("asset", lookup), zap.Int("maxBytes", maxAssetBytes))
 		return zero, true, true
 	}
 	var sum [32]byte
@@ -185,35 +196,57 @@ func DiffTOCWithZips(oldNodes, newNodes []TOCNode, oldZip, newZip *zip.Reader) T
 
 // DiffLibraries 对比两个本地文档库的目录树与资源内容。
 func (m *ReaderManager) DiffLibraries(libA, libB string) (TOCDiffResult, error) {
+	start := time.Now()
 	empty := TOCDiffResult{Added: []DiffEntry{}, Removed: []DiffEntry{}, Modified: []DiffEntry{}}
 	if m.repo == nil {
+		logger.Error("离线阅读器目录对比失败: 仓库未初始化",
+			zap.String("side", "diff"), zap.String("libA", libA), zap.String("libB", libB))
 		return empty, fmt.Errorf("仓库未初始化")
 	}
 	libAInfo, err := m.repo.GetLocalLibraryByID(libA)
 	if err != nil {
+		logLibraryLookupFailure("libA", libA, err)
 		return empty, fmt.Errorf("未找到文档库: %s", libA)
 	}
 	libBInfo, err := m.repo.GetLocalLibraryByID(libB)
 	if err != nil {
+		logLibraryLookupFailure("libB", libB, err)
 		return empty, fmt.Errorf("未找到文档库: %s", libB)
 	}
 	entryA, err := m.acquireZip(libA, libAInfo.FilePath)
 	if err != nil {
+		logger.Error("离线阅读器目录对比失败: 打开 libA 文档包失败",
+			zap.String("libId", libA), zap.String("format", libAInfo.Format), zap.Error(err))
 		return empty, err
 	}
 	defer m.releaseZip(entryA)
 	entryB, err := m.acquireZip(libB, libBInfo.FilePath)
 	if err != nil {
+		logger.Error("离线阅读器目录对比失败: 打开 libB 文档包失败",
+			zap.String("libId", libB), zap.String("format", libBInfo.Format), zap.Error(err))
 		return empty, err
 	}
 	defer m.releaseZip(entryB)
 	tocA, err := ParseTOCFromZip(&entryA.zr.Reader, libAInfo.Format)
 	if err != nil {
+		logger.Error("离线阅读器目录对比失败: 解析 libA 目录树失败",
+			zap.String("libId", libA), zap.String("format", libAInfo.Format), zap.Error(err))
 		return empty, err
 	}
 	tocB, err := ParseTOCFromZip(&entryB.zr.Reader, libBInfo.Format)
 	if err != nil {
+		logger.Error("离线阅读器目录对比失败: 解析 libB 目录树失败",
+			zap.String("libId", libB), zap.String("format", libBInfo.Format), zap.Error(err))
 		return empty, err
 	}
-	return DiffTOCWithZips(tocA, tocB, &entryA.zr.Reader, &entryB.zr.Reader), nil
+	res := DiffTOCWithZips(tocA, tocB, &entryA.zr.Reader, &entryB.zr.Reader)
+	logger.Info("离线阅读器完成两版本文档库目录对比",
+		zap.String("libA", libA),
+		zap.String("libB", libB),
+		zap.Int("added", len(res.Added)),
+		zap.Int("removed", len(res.Removed)),
+		zap.Int("modified", len(res.Modified)),
+		zap.Duration("elapsed", time.Since(start)),
+	)
+	return res, nil
 }

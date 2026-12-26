@@ -99,6 +99,13 @@ func main() {
 	logger.Info("==========================================================")
 	logger.Info("     华为产品文档下载管理器 - HWDocsDownGo 正在启动...     ")
 	logger.Info("==========================================================")
+	logger.Info("运行时环境信息",
+		zap.String("goVersion", runtime.Version()),
+		zap.String("os", runtime.GOOS),
+		zap.String("arch", runtime.GOARCH),
+		zap.Int("numCPU", runtime.NumCPU()),
+		zap.Int("pid", os.Getpid()),
+	)
 	logger.Debug("命令行参数配置",
 		zap.Int("port", *port),
 		zap.String("dbPath", *dbPath),
@@ -113,6 +120,7 @@ func main() {
 		logger.Error("初始化数据库失败", zap.String("dbPath", *dbPath), zap.Error(err))
 		os.Exit(1)
 	}
+	logger.Debug("数据库初始化完成", zap.String("dbPath", *dbPath))
 	repo := store.NewRepository(db)
 
 	// 3. 初始化全局系统配置并同步日志级别
@@ -183,7 +191,9 @@ func main() {
 			if scanRoot == "" {
 				scanRoot = dir
 			}
-			_, _ = localScanner.ScanDirectory(scanRoot)
+			if _, err := localScanner.ScanDirectory(scanRoot); err != nil {
+				logger.Error("解压完成后扫描本地目录失败", zap.String("scanRoot", scanRoot), zap.Error(err))
+			}
 		})
 	})
 
@@ -205,6 +215,7 @@ func main() {
 	})
 	compatServer := browserdl.NewCompatServer(browserdl.CompatDefaultAddr, browserHandler)
 	if cfg.CompatICSLitePort || *dlStart {
+		logger.Info("启用 ICSLite 兼容监听", zap.String("addr", browserdl.CompatDefaultAddr))
 		if err := compatServer.Start(); err != nil {
 			logger.Warn("启动 ICSLite 51299 兼容服务失败（可能端口已被占用）", zap.Error(err))
 		}
@@ -222,11 +233,13 @@ func main() {
 		logger.SafeGo("auto-sync-categories", func() {
 			time.Sleep(500 * time.Millisecond)
 			logger.Info("正在后台自动同步产品大类、二级产品线与型号数据...")
-			_ = catCrawler.SyncAllCategoriesAndProducts(func(st crawler.CategorySyncStatus) {
+			if err := catCrawler.SyncAllCategoriesAndProducts(func(st crawler.CategorySyncStatus) {
 				handler.BroadcastCategorySyncProgress(st)
 			}, func(st crawler.CategorySyncStatus) {
 				handler.BroadcastCategorySyncFinished(st)
-			})
+			}); err != nil {
+				logger.Error("后台自动同步产品大类与型号失败", zap.Error(err))
+			}
 		})
 	}
 
@@ -235,7 +248,9 @@ func main() {
 		logger.SafeGo("auto-scan-download-dir", func() {
 			time.Sleep(1 * time.Second)
 			logger.Info("自动扫描本地下载目录", zap.String("downloadDir", cfg.DownloadDir))
-			localScanner.ScanDirectory(cfg.DownloadDir)
+			if _, err := localScanner.ScanDirectory(cfg.DownloadDir); err != nil {
+				logger.Error("自动扫描本地下载目录失败", zap.String("downloadDir", cfg.DownloadDir), zap.Error(err))
+			}
 		})
 	}
 
@@ -263,9 +278,9 @@ func main() {
 	}
 
 	// 10. 统一优雅退出信号监听与资源释放
-	<-quit
+	sig := <-quit
 
-	logger.Info("📢 收到停机指令，正在优雅关闭服务...")
+	logger.Info("📢 收到停机指令，正在优雅关闭服务...", zap.String("signal", sig.String()))
 
 	// 10.1 停止接收新 HTTP 请求并关闭现有连接 (5s 超时)
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -275,7 +290,9 @@ func main() {
 	}
 
 	// 10.1b 停止 51299 兼容服务、调度器与后台认证续期
-	_ = compatServer.Stop(shutdownCtx)
+	if err := compatServer.Stop(shutdownCtx); err != nil {
+		logger.Warn("关闭 ICSLite 兼容服务失败", zap.Error(err))
+	}
 	appCancel()
 	scheduler.Stop()
 
@@ -290,8 +307,11 @@ func main() {
 
 	// 10.4 关闭 SQLite 连接
 	if sqlDB, err := db.DB(); err == nil {
-		_ = sqlDB.Close()
-		logger.Info("SQLite 数据库连接已安全关闭")
+		if closeErr := sqlDB.Close(); closeErr != nil {
+			logger.Warn("关闭 SQLite 数据库连接失败", zap.Error(closeErr))
+		} else {
+			logger.Info("SQLite 数据库连接已安全关闭")
+		}
 	}
 
 	logger.Info("==========================================================")

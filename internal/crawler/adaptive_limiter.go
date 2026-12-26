@@ -133,7 +133,7 @@ func (l *AdaptiveRateLimiter) ReportError(statusCode int, respBodyStr string, er
 		case l.errorStreak == 1:
 			// 规则 1：首次遇到错误，随机退避并减少线程数量（减半，最低为 1）
 			jitter := time.Duration(rand.IntN(1500)+1000) * time.Millisecond // 1.0s ~ 2.5s Jitter
-			backoff = 1500*time.Millisecond + jitter                        // 总计 2.5s ~ 4.0s
+			backoff = 1500*time.Millisecond + jitter                         // 总计 2.5s ~ 4.0s
 			newLimit := oldLimit / 2
 			if newLimit < 1 {
 				newLimit = 1
@@ -149,7 +149,7 @@ func (l *AdaptiveRateLimiter) ReportError(statusCode int, respBodyStr string, er
 		case l.errorStreak >= 2:
 			// 规则 2：还报错，则线程降低为 1
 			jitter := time.Duration(rand.IntN(2500)+1500) * time.Millisecond // 1.5s ~ 4.0s Jitter
-			backoff = 3000*time.Millisecond + jitter                        // 总计 4.5s ~ 7.0s
+			backoff = 3000*time.Millisecond + jitter                         // 总计 4.5s ~ 7.0s
 			if oldLimit > 1 {
 				l.currentLimit = 1
 				changed = true
@@ -197,19 +197,23 @@ func (l *AdaptiveRateLimiter) ReportError(statusCode int, respBodyStr string, er
 
 	logger.Warn("自适应并发协调器捕获到错误",
 		zap.Int("statusCode", statusCode),
+		zap.Bool("isRateLimit", isRateLimit),
 		zap.Int("errorStreak", l.errorStreak),
 		zap.Int("oldLimit", oldLimit),
 		zap.Int("currentLimit", l.currentLimit),
 		zap.Bool("limitChanged", changed),
 		zap.Duration("backoff", backoff),
 		zap.String("reason", reason),
+		zap.Error(err),
 	)
 
 	fn := l.onLimitChange
 	if fn != nil {
 		// 在锁外调用回调，防止阻塞
 		current := l.currentLimit
-		go fn(oldLimit, current, reason, backoff)
+		logger.SafeGo("adaptive-limiter-limit-change", func() {
+			fn(oldLimit, current, reason, backoff)
+		})
 	}
 
 	return backoff, l.currentLimit, changed
@@ -234,7 +238,10 @@ func (l *AdaptiveRateLimiter) ReportSuccess() {
 		logger.Info("自适应并发恢复探测", zap.Int("from", oldLimit), zap.Int("to", l.currentLimit))
 		fn := l.onLimitChange
 		if fn != nil {
-			go fn(oldLimit, l.currentLimit, reason, 0)
+			current := l.currentLimit
+			logger.SafeGo("adaptive-limiter-limit-change", func() {
+				fn(oldLimit, current, reason, 0)
+			})
 		}
 	}
 }

@@ -1,10 +1,12 @@
 package scanner
 
 import (
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -40,14 +42,21 @@ type Doc struct {
 
 // ScanDirectory 扫描指定目录并自动打标已下载文档
 func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
+	start := time.Now()
 	if dirPath == "" {
 		logger.Warn("扫描本地文档失败: 目录路径为空")
 		return nil, os.ErrNotExist
 	}
 
-	if _, err := os.Stat(dirPath); os.IsNotExist(err) {
-		logger.Warn("扫描本地文档失败: 目标目录不存在", zap.String("dirPath", dirPath))
-		return nil, err
+	if fi, err := os.Stat(dirPath); err != nil {
+		if os.IsNotExist(err) {
+			logger.Warn("扫描本地文档失败: 目标目录不存在", zap.String("dirPath", dirPath))
+			return nil, err
+		}
+		logger.Warn("扫描本地文档: 目标目录状态检查失败，仍尝试继续遍历",
+			zap.String("dirPath", dirPath), zap.Error(err))
+	} else if !fi.IsDir() {
+		logger.Warn("扫描本地文档: 目标路径不是目录", zap.String("dirPath", dirPath))
 	}
 
 	logger.Info("开始扫描本地文档目录", zap.String("dirPath", dirPath))
@@ -106,15 +115,25 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 	matchedMap := make(map[string]string) // nid -> localPath
 	var updatedDocs []Doc
 	var parsedLibs []store.LocalLibrary
+	skippedTempFiles := 0
+	skippedInvalidFiles := 0
+	metaParseFailures := 0
+	walkErrors := 0
 
 	// 2. 遍历本地目录
 	err = filepath.Walk(dirPath, func(path string, info fs.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil {
+			walkErrors++
+			logger.Warn("扫描本地目录时访问路径失败，已跳过", zap.String("path", path), zap.Error(err))
+			return nil
+		}
+		if info.IsDir() {
 			return nil
 		}
 		// 忽略临时文件与分片续传指针文件
 		lowerName := strings.ToLower(info.Name())
 		if strings.HasSuffix(lowerName, ".tmp") || strings.HasSuffix(lowerName, ".info") || strings.HasSuffix(lowerName, ".info.tmp") {
+			skippedTempFiles++
 			return nil
 		}
 
@@ -158,6 +177,7 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		var pkgMeta *LocalPackageMeta
 		if extLower == ".hdx" || extLower == ".hwics" {
 			if isBad, reason := IsCorruptedOrAuthHtmlFile(path); isBad {
+				skippedInvalidFiles++
 				logger.Warn("扫描检测到疑似伪 HTML 登录页或 0 字节损坏文档包，已跳过入库（保留原文件未删除）",
 					zap.String("path", path),
 					zap.String("reason", reason),
@@ -203,6 +223,7 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 					}
 				}
 			} else {
+				metaParseFailures++
 				logger.Warn("解析本地文档包 profile.xml 失败（可能非标准包或损坏）", zap.String("path", path), zap.Error(mErr))
 			}
 		}
@@ -211,6 +232,7 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 			if pkgMeta == nil {
 				// 非 hdx/hwics 文件再执行伪 HTML 校验（仅告警跳过，绝不删除用户文件）
 				if isBad, reason := IsCorruptedOrAuthHtmlFile(path); isBad {
+					skippedInvalidFiles++
 					logger.Warn("扫描检测到疑似伪 HTML 登录页或 0 字节损坏文件，已跳过打标（保留原文件未删除）",
 						zap.String("path", path),
 						zap.String("reason", reason),
@@ -272,32 +294,64 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 			if rel, rErr := filepath.Rel(absRoot, absScan); rErr == nil && rel != "." && rel != "" && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
 				isSubtreeScan = true
 			}
+		} else {
+			logger.Warn("扫描本地文档: 解析下载根目录/扫描目录绝对路径失败，按全量扫描处理",
+				zap.String("dirPath", dirPath),
+				zap.String("downloadDir", rootDir),
+				zap.NamedError("rootDirErr", err1),
+				zap.NamedError("scanDirErr", err2),
+			)
 		}
 	}
 
+	syncFailed := false
 	if isSubtreeScan {
 		if len(matchedMap) > 0 {
-			_ = s.repo.BatchUpdateDocsDownloaded(matchedMap)
+			if err := s.repo.BatchUpdateDocsDownloaded(matchedMap); err != nil {
+				syncFailed = true
+				logger.Error("子目录增量扫描更新文档下载状态失败",
+					zap.String("dirPath", dirPath), zap.Int("matchedDocs", len(matchedMap)), zap.Error(err))
+			}
 		}
+		failedLibWrites := 0
 		for i := range parsedLibs {
-			_ = s.repo.UpsertLocalLibrary(&parsedLibs[i])
+			if err := s.repo.UpsertLocalLibrary(&parsedLibs[i]); err != nil {
+				failedLibWrites++
+				syncFailed = true
+				if failedLibWrites <= 3 {
+					logger.Error("子目录增量扫描写入本地文档库记录失败",
+						zap.String("libId", parsedLibs[i].ID),
+						zap.String("fileName", parsedLibs[i].FileName),
+						zap.Error(err),
+					)
+				}
+			}
+		}
+		if failedLibWrites > 3 {
+			logger.Error("子目录增量扫描写入本地文档库记录失败过多（仅展示前 3 条）",
+				zap.Int("failedLibs", failedLibWrites), zap.Int("parsedLibs", len(parsedLibs)))
 		}
 		logger.Info("子目录增量扫描同步完成（保留其他目录既有状态）",
 			zap.String("dirPath", dirPath),
 			zap.Int("matchedDocs", len(matchedMap)),
 			zap.Int("parsedLibs", len(parsedLibs)),
+			zap.Int("failedLibWrites", failedLibWrites),
+			zap.Duration("elapsed", time.Since(start)),
 		)
 	} else {
 		// 3. 全量状态同步（匹配到的打标 1，本地未匹配到/已被删除的重置为 0）
 		if err := s.repo.SyncDownloadedDocs(matchedMap); err != nil {
-			logger.Error("同步本地文档下载状态失败", zap.Error(err))
+			syncFailed = true
+			logger.Error("同步本地文档下载状态失败", zap.String("dirPath", dirPath), zap.Error(err))
 		} else {
 			logger.Info("同步本地文档下载状态成功", zap.Int("matchedDocs", len(matchedMap)))
 		}
 
 		// 4. 同步解析出的本地 .hdx/.hwics 文档库档案
 		if err := s.repo.SyncLocalLibraries(parsedLibs); err != nil {
-			logger.Error("同步本地文档库档案失败", zap.Error(err))
+			syncFailed = true
+			logger.Error("同步本地文档库档案失败",
+				zap.String("dirPath", dirPath), zap.Int("parsedLibs", len(parsedLibs)), zap.Error(err))
 		}
 	}
 
@@ -306,6 +360,13 @@ func (s *LocalScanner) ScanDirectory(dirPath string) (*ScanResult, error) {
 		zap.Int("totalFiles", totalFiles),
 		zap.Int("matchedDocs", len(matchedMap)),
 		zap.Int("parsedLibs", len(parsedLibs)),
+		zap.Int("skippedTempFiles", skippedTempFiles),
+		zap.Int("skippedInvalidFiles", skippedInvalidFiles),
+		zap.Int("metaParseFailures", metaParseFailures),
+		zap.Int("walkErrors", walkErrors),
+		zap.Bool("subtreeScan", isSubtreeScan),
+		zap.Bool("syncFailed", syncFailed),
+		zap.Duration("elapsed", time.Since(start)),
 	)
 
 	return &ScanResult{
@@ -343,6 +404,7 @@ func normalizeName(s string) string {
 func IsCorruptedOrAuthHtmlFile(filePath string) (bool, string) {
 	fi, err := os.Stat(filePath)
 	if err != nil {
+		logger.Warn("扫描校验文件状态失败，按无法读取处理", zap.String("fileName", filepath.Base(filePath)), zap.Error(err))
 		return true, "无法读取文件状态"
 	}
 	if fi.Size() == 0 {
@@ -354,11 +416,15 @@ func IsCorruptedOrAuthHtmlFile(filePath string) (bool, string) {
 		if fi.Size() < 500*1024 { // 小于 500KB 嗅探文件头
 			f, err := os.Open(filePath)
 			if err != nil {
+				logger.Warn("扫描校验时打开文件失败，跳过伪 HTML 内容检测", zap.String("fileName", filepath.Base(filePath)), zap.Error(err))
 				return false, ""
 			}
 			defer f.Close()
 			buf := make([]byte, 512)
-			n, _ := f.Read(buf)
+			n, readErr := f.Read(buf)
+			if readErr != nil && readErr != io.EOF {
+				logger.Warn("扫描校验时读取文件头失败", zap.String("fileName", filepath.Base(filePath)), zap.Error(readErr))
+			}
 			if n > 0 {
 				// 合法 ZIP 魔数（PK\x03\x04 / PK\x05\x06）绝不误判为 HTML 登录页（防止内部条目名含 login.html 误杀）
 				if (ext == ".zip" || ext == ".hdx" || ext == ".hwics") && n >= 4 &&

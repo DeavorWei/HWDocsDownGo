@@ -75,7 +75,7 @@ func (c *CategoryCrawler) FetchCategories() ([]store.Category, error) {
 	}
 
 	if err := json.Unmarshal(body, &resp); err != nil {
-		logger.Error("解析产品分类 JSON 失败", zap.Error(err))
+		logger.Error("解析产品分类 JSON 失败", zap.Int("bodyBytes", len(body)), zap.Error(err))
 		return nil, fmt.Errorf("解析产品分类 JSON 失败: %w", err)
 	}
 
@@ -116,10 +116,14 @@ func (c *CategoryCrawler) FetchCategories() ([]store.Category, error) {
 
 	if c.repo != nil {
 		if len(categories) > 0 {
-			c.repo.UpsertCategories(categories)
+			if err := c.repo.UpsertCategories(categories); err != nil {
+				logger.Warn("写入产品分类失败", zap.Int("categoryCount", len(categories)), zap.Error(err))
+			}
 		}
 		if len(productLines) > 0 {
-			c.repo.UpsertProductLines(productLines)
+			if err := c.repo.UpsertProductLines(productLines); err != nil {
+				logger.Warn("写入产品线失败", zap.Int("productLineCount", len(productLines)), zap.Error(err))
+			}
 		}
 	}
 
@@ -159,9 +163,9 @@ func (c *CategoryCrawler) FetchProductsByLineWithContext(ctx context.Context, li
 	var resp struct {
 		Code string `json:"code"`
 		Data struct {
-			CategoryName        string `json:"categoryName"`
-			ProductLineName     string `json:"productLineName"`
-			CustomLink          []struct {
+			CategoryName    string `json:"categoryName"`
+			ProductLineName string `json:"productLineName"`
+			CustomLink      []struct {
 				Title string `json:"title"`
 				Links [][]struct {
 					Name string `json:"name"`
@@ -320,7 +324,13 @@ func (c *CategoryCrawler) FetchProductsByLineWithContext(ctx context.Context, li
 	lineName := resp.Data.ProductLineName
 	if lineName == "" {
 		if c.repo != nil {
-			if l, _ := c.repo.GetProductLineByID(lineID); l != nil && l.Name != "" {
+			l, err := c.repo.GetProductLineByID(lineID)
+			if err != nil {
+				logger.Warn(FormatWorkerMsg(workerTag, "回查产品线名称失败"),
+					append([]zap.Field{zap.String("lineId", lineID), zap.Error(err)}, WorkerZapFields(workerID)...)...,
+				)
+			}
+			if l != nil && l.Name != "" {
 				lineName = l.Name
 			} else {
 				lineName = lineID
@@ -337,13 +347,20 @@ func (c *CategoryCrawler) FetchProductsByLineWithContext(ctx context.Context, li
 				zap.String("lineId", lineID),
 				zap.String("linePid", linePid),
 				zap.String("requestUrl", apiURL),
-				zap.String("responseBody", string(body)),
+				zap.Int("responseBytes", len(body)),
+				zap.String("responsePreview", truncate(string(body), 200)),
 			}, WorkerZapFields(workerID)...)...,
 		)
 
 		// 容错兜底：若该产品线本身是独立单品/解决方案（华为未分配 sub-model 树，直接挂载版本与文档），将其自身收录为产品型号
 		if c.repo != nil {
-			if line, _ := c.repo.GetProductLineByID(lineID); line != nil && line.ProID != "" {
+			line, lineErr := c.repo.GetProductLineByID(lineID)
+			if lineErr != nil {
+				logger.Warn(FormatWorkerMsg(workerTag, "读取独立产品线信息失败"),
+					append([]zap.Field{zap.String("lineId", lineID), zap.Error(lineErr)}, WorkerZapFields(workerID)...)...,
+				)
+			}
+			if line != nil && line.ProID != "" {
 				singleProd := store.Product{
 					ID:            line.ProID,
 					ProductLineID: line.ID,
@@ -354,25 +371,45 @@ func (c *CategoryCrawler) FetchProductsByLineWithContext(ctx context.Context, li
 					UpdatedAt:     now,
 				}
 				products = append(products, singleProd)
-				c.repo.UpsertProducts(products)
-				logger.Info(FormatWorkerMsg(workerTag, fmt.Sprintf("产品线 [%s] 本身为独立单品/解决方案，已作为独立型号自动收录", line.Name)),
-					append([]zap.Field{
-						zap.String("lineName", line.Name),
-						zap.String("productId", line.ProID),
-					}, WorkerZapFields(workerID)...)...,
-				)
+				if err := c.repo.UpsertProducts(products); err != nil {
+					logger.Warn(FormatWorkerMsg(workerTag, fmt.Sprintf("产品线 [%s] 独立型号入库失败", line.Name)),
+						append([]zap.Field{
+							zap.String("lineName", line.Name),
+							zap.String("lineId", lineID),
+							zap.String("productId", line.ProID),
+							zap.Error(err),
+						}, WorkerZapFields(workerID)...)...,
+					)
+				} else {
+					logger.Info(FormatWorkerMsg(workerTag, fmt.Sprintf("产品线 [%s] 本身为独立单品/解决方案，已作为独立型号自动收录", line.Name)),
+						append([]zap.Field{
+							zap.String("lineName", line.Name),
+							zap.String("productId", line.ProID),
+						}, WorkerZapFields(workerID)...)...,
+					)
+				}
 			}
 		}
 	} else {
 		if c.repo != nil {
-			c.repo.UpsertProducts(products)
+			if err := c.repo.UpsertProducts(products); err != nil {
+				logger.Warn(FormatWorkerMsg(workerTag, fmt.Sprintf("产品线 [%s] 型号入库失败", lineName)),
+					append([]zap.Field{
+						zap.String("lineName", lineName),
+						zap.String("lineId", lineID),
+						zap.Int("productCount", len(products)),
+						zap.Error(err),
+					}, WorkerZapFields(workerID)...)...,
+				)
+			} else {
+				logger.Debug(FormatWorkerMsg(workerTag, fmt.Sprintf("产品线 [%s] 型号入库完成", lineName)),
+					append([]zap.Field{
+						zap.String("lineName", lineName),
+						zap.Int("productCount", len(products)),
+					}, WorkerZapFields(workerID)...)...,
+				)
+			}
 		}
-		logger.Debug(FormatWorkerMsg(workerTag, fmt.Sprintf("产品线 [%s] 型号入库完成", lineName)),
-			append([]zap.Field{
-				zap.String("lineName", lineName),
-				zap.Int("productCount", len(products)),
-			}, WorkerZapFields(workerID)...)...,
-		)
 	}
 
 	return products, nil
@@ -455,14 +492,22 @@ func (c *CategoryCrawler) FetchSubModelsAndVersionsWithContext(ctx context.Conte
 
 	if c.repo != nil {
 		if len(subModels) > 0 {
-			c.repo.UpsertSubModels(subModels)
+			if err := c.repo.UpsertSubModels(subModels); err != nil {
+				logger.Warn(FormatWorkerMsg(workerTag, "子型号入库失败"),
+					append([]zap.Field{zap.String("productId", productID), zap.Int("subModelCount", len(subModels)), zap.Error(err)}, WorkerZapFields(workerID)...)...,
+				)
+			}
 		}
 		if len(versions) > 0 {
-			c.repo.UpsertVersions(versions)
+			if err := c.repo.UpsertVersions(versions); err != nil {
+				logger.Warn(FormatWorkerMsg(workerTag, "产品版本入库失败"),
+					append([]zap.Field{zap.String("productId", productID), zap.Int("versionCount", len(versions)), zap.Error(err)}, WorkerZapFields(workerID)...)...,
+				)
+			}
 		}
 	}
 
-	logger.Debug(FormatWorkerMsg(workerTag, "子型号与版本解析入库成功"),
+	logger.Debug(FormatWorkerMsg(workerTag, "子型号与版本解析完成"),
 		append([]zap.Field{
 			zap.String("productId", productID),
 			zap.Int("subModels", len(subModels)),
@@ -474,7 +519,11 @@ func (c *CategoryCrawler) FetchSubModelsAndVersionsWithContext(ctx context.Conte
 
 // SyncAllCategoriesAndProducts 同步全量产品大类、二级产品线以及产品型号树
 func (c *CategoryCrawler) SyncAllCategoriesAndProducts(onProgress func(CategorySyncStatus), onFinished func(CategorySyncStatus)) error {
-	existingCats, _ := c.repo.GetAllCategories()
+	syncStart := time.Now()
+	existingCats, existingErr := c.repo.GetAllCategories()
+	if existingErr != nil {
+		logger.Warn("读取已有产品分类失败，将按首次同步处理", zap.Error(existingErr))
+	}
 	isInitial := len(existingCats) == 0
 
 	status := CategorySyncStatus{
@@ -502,7 +551,14 @@ func (c *CategoryCrawler) SyncAllCategoriesAndProducts(onProgress func(CategoryS
 	status.TotalCategories = len(categories)
 	var allLines []store.ProductLine
 	for _, cat := range categories {
-		lines, _ := c.repo.GetProductLinesByCategoryID(cat.ID)
+		lines, err := c.repo.GetProductLinesByCategoryID(cat.ID)
+		if err != nil {
+			logger.Warn("读取分类下产品线失败",
+				zap.String("categoryId", cat.ID),
+				zap.String("categoryName", cat.Name),
+				zap.Error(err),
+			)
+		}
 		allLines = append(allLines, lines...)
 	}
 	status.TotalLines = len(allLines)
@@ -548,6 +604,7 @@ func (c *CategoryCrawler) SyncAllCategoriesAndProducts(onProgress func(CategoryS
 
 	var totalProducts int64
 	var completedLines int64
+	var failedLines int64
 	var statusMu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -580,8 +637,10 @@ func (c *CategoryCrawler) SyncAllCategoriesAndProducts(onProgress func(CategoryS
 						zap.Int("productCount", len(prods)),
 					)
 				} else {
+					atomic.AddInt64(&failedLines, 1)
 					logger.Warn(fmt.Sprintf("%s 产品线 [%s] 解析失败", workerTag, line.Name),
 						zap.Int("workerId", workerID),
+						zap.String("lineId", line.ID),
 						zap.String("lineName", line.Name),
 						zap.Error(err),
 					)
@@ -605,6 +664,14 @@ func (c *CategoryCrawler) SyncAllCategoriesAndProducts(onProgress func(CategoryS
 	}
 
 	wg.Wait()
+	completed := atomic.LoadInt64(&completedLines)
+	if int(completed) < len(allLines) {
+		logger.Warn("产品分类树同步存在未处理的产品线（部分工作协程因并发上限调减提前退出）",
+			zap.Int("totalLines", len(allLines)),
+			zap.Int("completedLines", int(completed)),
+			zap.Int("unprocessedLines", len(allLines)-int(completed)),
+		)
+	}
 
 	status.IsSyncing = false
 	status.CurrentLine = len(allLines)
@@ -618,7 +685,9 @@ func (c *CategoryCrawler) SyncAllCategoriesAndProducts(onProgress func(CategoryS
 		zap.Int("categories", len(categories)),
 		zap.Int("lines", len(allLines)),
 		zap.Int("products", int(totalProducts)),
+		zap.Int("failedLines", int(atomic.LoadInt64(&failedLines))),
 		zap.Int("workers", numWorkers),
+		zap.Duration("elapsed", time.Since(syncStart)),
 	)
 	return nil
 }

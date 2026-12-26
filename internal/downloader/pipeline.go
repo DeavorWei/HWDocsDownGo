@@ -14,8 +14,10 @@ import (
 	"strings"
 	"unicode"
 
+	"go.uber.org/zap"
 	"golang.org/x/text/encoding/simplifiedchinese"
 
+	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
 )
 
@@ -29,11 +31,11 @@ const (
 
 var (
 	// 对齐 ICSLite DownloadSingleUtils.isZipFilePartNo：仅大写 H+数字 属于 Hp/Hc 派生分支，小写 h001 归属 x001/x002 分支
-	rePartNoSW       = regexp.MustCompile(`^H\d+$`)
-	rePartNoPGP      = regexp.MustCompile(`(?i)^Hp\d+$`)
-	rePartNoCMS      = regexp.MustCompile(`(?i)^Hc\d+$`)
-	rePartNoPair     = regexp.MustCompile(`(?i)(^|&)partNo=[^&]*`)
-	reSaveTypeParam  = regexp.MustCompile(`(?i)(^|&)saveType=[^&]*`)
+	rePartNoSW      = regexp.MustCompile(`^H\d+$`)
+	rePartNoPGP     = regexp.MustCompile(`(?i)^Hp\d+$`)
+	rePartNoCMS     = regexp.MustCompile(`(?i)^Hc\d+$`)
+	rePartNoPair    = regexp.MustCompile(`(?i)(^|&)partNo=[^&]*`)
+	reSaveTypeParam = regexp.MustCompile(`(?i)(^|&)saveType=[^&]*`)
 )
 
 func hasSignatureExtension(rawPath string) bool {
@@ -254,6 +256,8 @@ func ExtractZipSafe(zipPath, targetDir string) error {
 		if freeBytes < need {
 			return fmt.Errorf("磁盘剩余空间不足（需至少 %d MB，当前可用 %d MB）", need/(1024*1024), freeBytes/(1024*1024))
 		}
+	} else if dErr != nil {
+		logger.Debug("获取解压目标磁盘可用空间失败，跳过解压前空间预检", zap.String("targetDir", targetDir), zap.Error(dErr))
 	}
 
 	zr, err := zip.OpenReader(zipPath)
@@ -347,6 +351,8 @@ func ExtractZipExpectFile(zipPath, targetDir, expectPath string) (string, error)
 		if freeBytes < need {
 			return "", fmt.Errorf("磁盘剩余空间不足（需至少 %d MB，当前可用 %d MB）", need/(1024*1024), freeBytes/(1024*1024))
 		}
+	} else if dErr != nil {
+		logger.Debug("获取定向解压目标磁盘可用空间失败，跳过解压前空间预检", zap.String("targetDir", targetDir), zap.Error(dErr))
 	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {

@@ -6,6 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 // DefaultChunkSize 对齐 ICSLite 100MB 分片断点续传粒度
@@ -70,23 +74,49 @@ func BuildChunkPlan(urlStr string, totalBytes, chunkSize int64) *ChunkState {
 func LoadChunkState(tempPath, urlStr string, totalBytes int64) *ChunkState {
 	fi, err := os.Stat(tempPath)
 	if err != nil || fi.IsDir() || fi.Size() != totalBytes {
+		if err != nil {
+			logger.Debug("未找到可续传的下载临时文件，放弃断点续传", zap.String("tempPath", tempPath), zap.String("reason", err.Error()))
+		} else {
+			logger.Debug("下载临时文件状态不满足续传条件，放弃断点续传",
+				zap.String("tempPath", tempPath),
+				zap.Bool("isDir", fi.IsDir()),
+				zap.Int64("actualSize", fi.Size()),
+				zap.Int64("expectedSize", totalBytes),
+			)
+		}
 		return nil
 	}
 	data, err := os.ReadFile(ChunkInfoPath(tempPath))
 	if err != nil {
+		logger.Debug("读取分片续传状态文件失败，放弃断点续传", zap.String("infoPath", ChunkInfoPath(tempPath)), zap.Error(err))
 		return nil
 	}
 	var st ChunkState
 	if err := json.Unmarshal(data, &st); err != nil {
+		logger.Debug("分片续传状态文件解析失败，放弃断点续传", zap.String("infoPath", ChunkInfoPath(tempPath)), zap.Error(err))
 		return nil
 	}
 	if st.TotalBytes != totalBytes || (st.URL != "" && urlStr != "" && st.URL != urlStr) || len(st.Chunks) == 0 {
+		logger.Debug("分片续传状态与当前下载不匹配，放弃断点续传",
+			zap.String("infoPath", ChunkInfoPath(tempPath)),
+			zap.Int64("stateTotalBytes", st.TotalBytes),
+			zap.Int64("expectedTotalBytes", totalBytes),
+			zap.Int("stateChunks", len(st.Chunks)),
+			zap.Bool("urlMatches", st.URL == "" || urlStr == "" || st.URL == urlStr),
+		)
 		return nil
 	}
 	for i := range st.Chunks {
 		ch := &st.Chunks[i]
 		expectedLen := ch.End - ch.Start + 1
 		if ch.Start < 0 || ch.End < ch.Start || ch.End >= totalBytes || ch.Downloaded < 0 || ch.Downloaded > expectedLen {
+			logger.Debug("分片续传状态包含非法分片信息，放弃断点续传",
+				zap.String("infoPath", ChunkInfoPath(tempPath)),
+				zap.Int("chunkIndex", i),
+				zap.Int64("start", ch.Start),
+				zap.Int64("end", ch.End),
+				zap.Int64("downloaded", ch.Downloaded),
+			)
 			return nil
 		}
 		if ch.Done && ch.Downloaded < expectedLen {
@@ -163,6 +193,9 @@ func (s *ChunkState) SaveAtomic(tempPath string) error {
 // RemoveChunkState 清理 .info 和 .info.tmp
 func RemoveChunkState(tempPath string) {
 	infoPath := ChunkInfoPath(tempPath)
-	_ = os.Remove(infoPath)
-	_ = os.Remove(infoPath + ".tmp")
+	for _, p := range []string{infoPath, infoPath + ".tmp"} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			logger.Warn("清理分片续传状态文件失败", zap.String("path", p), zap.Error(err))
+		}
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"container/list"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -18,6 +19,7 @@ import (
 
 	"go.uber.org/zap"
 	"golang.org/x/text/encoding/simplifiedchinese"
+	"gorm.io/gorm"
 
 	"hwdocsdown/internal/logger"
 	"hwdocsdown/internal/store"
@@ -39,6 +41,9 @@ const (
 var (
 	htmlCharsetRe = regexp.MustCompile(`(?i)charset\s*=\s*["']?([a-zA-Z0-9_-]+)`)
 	xmlEncodingRe = regexp.MustCompile(`(?i)encoding\s*=\s*["'][^"']+["']`)
+
+	// errAssetNotFound 标识包内不存在目标资源，用于与读取失败/文档包损坏区分日志级别
+	errAssetNotFound = errors.New("包内未找到资源")
 )
 
 // TOCNode 标准化离线文档目录节点
@@ -97,7 +102,7 @@ func (m *ReaderManager) acquireZip(libID, filePath string) (*poolEntry, error) {
 
 	zr, err := zip.OpenReader(filePath)
 	if err != nil {
-		logger.Error("离线阅读器打开文档包 ZIP 失败", zap.String("libId", libID), zap.String("filePath", filePath), zap.Error(err))
+		logger.Error("离线阅读器打开文档包 ZIP 失败", zap.String("libId", libID), zap.String("fileName", filepath.Base(filePath)), zap.Error(err))
 		return nil, fmt.Errorf("打开文档包失败: %w", err)
 	}
 
@@ -117,7 +122,8 @@ func (m *ReaderManager) acquireZip(libID, filePath string) (*poolEntry, error) {
 	entry := &poolEntry{libID: libID, path: filePath, zr: zr, refs: 1}
 	elem := m.lru.PushFront(entry)
 	m.entries[libID] = elem
-	logger.Debug("离线阅读器打开并缓存文档包句柄", zap.String("libId", libID), zap.String("filePath", filePath), zap.Int("poolSize", m.lru.Len()))
+	logger.Debug("离线阅读器打开并缓存文档包句柄",
+		zap.String("libId", libID), zap.String("fileName", filepath.Base(filePath)), zap.Int("poolSize", m.lru.Len()))
 	return entry, nil
 }
 
@@ -141,30 +147,53 @@ func (m *ReaderManager) closeEntryLocked(entry *poolEntry) {
 		return
 	}
 	entry.closed = true
-	_ = entry.zr.Close()
+	if err := entry.zr.Close(); err != nil {
+		logger.Warn("离线阅读器关闭文档包句柄失败",
+			zap.String("libId", entry.libID), zap.String("fileName", filepath.Base(entry.path)), zap.Error(err))
+	}
 }
 
 // CloseAll 停机时释放全部已打开的 ZIP 句柄；仍被读取中的句柄延迟到释放时关闭。
 func (m *ReaderManager) CloseAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	closed := 0
+	pendingRelease := 0
 	for elem := m.lru.Front(); elem != nil; elem = elem.Next() {
 		entry := elem.Value.(*poolEntry)
 		entry.evicted = true
 		if entry.refs <= 0 {
+			if !entry.closed {
+				closed++
+			}
 			m.closeEntryLocked(entry)
+		} else {
+			pendingRelease++
 		}
 	}
 	m.lru.Init()
 	m.entries = make(map[string]*list.Element)
+	logger.Info("离线阅读器关闭全部文档包句柄",
+		zap.Int("closedCount", closed), zap.Int("pendingReleaseCount", pendingRelease))
+}
+
+// logLibraryLookupFailure 区分“文档库不存在”（用户输入问题）与“数据库查询失败”（系统错误）
+func logLibraryLookupFailure(side, libID string, err error) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		logger.Warn("离线阅读器未找到文档库", zap.String("side", side), zap.String("libId", libID), zap.Error(err))
+		return
+	}
+	logger.Error("离线阅读器查询文档库失败", zap.String("side", side), zap.String("libId", libID), zap.Error(err))
 }
 
 func (m *ReaderManager) resolveLibrary(libID string) (*store.LocalLibrary, *poolEntry, error) {
 	if m.repo == nil {
+		logger.Error("离线阅读器访问失败: 仓库未初始化", zap.String("side", "resolve"), zap.String("libId", libID))
 		return nil, nil, fmt.Errorf("仓库未初始化")
 	}
 	lib, err := m.repo.GetLocalLibraryByID(libID)
 	if err != nil {
+		logLibraryLookupFailure("resolve", libID, err)
 		return nil, nil, fmt.Errorf("未找到文档库: %s", libID)
 	}
 	entry, err := m.acquireZip(libID, lib.FilePath)
@@ -177,10 +206,12 @@ func (m *ReaderManager) resolveLibrary(libID string) (*store.LocalLibrary, *pool
 // GetHomePage 返回规范化后的文档库主页路径。
 func (m *ReaderManager) GetHomePage(libID string) (string, error) {
 	if m.repo == nil {
+		logger.Error("离线阅读器读取主页失败: 仓库未初始化", zap.String("side", "homepage"), zap.String("libId", libID))
 		return "", fmt.Errorf("仓库未初始化")
 	}
 	lib, err := m.repo.GetLocalLibraryByID(libID)
 	if err != nil {
+		logLibraryLookupFailure("homepage", libID, err)
 		return "", fmt.Errorf("未找到文档库: %s", libID)
 	}
 	return normalizeTOCURL(lib.HomePage, ""), nil
@@ -583,11 +614,11 @@ type hwicsPidMeta struct {
 }
 
 type hwicsContext struct {
-	files        map[string]*zip.File
-	meta         map[string]hwicsTopicMeta
-	pids         map[string]hwicsPidMeta
-	pidOrder     []string
-	nodeBudget   int
+	files      map[string]*zip.File
+	meta       map[string]hwicsTopicMeta
+	pids       map[string]hwicsPidMeta
+	pidOrder   []string
+	nodeBudget int
 }
 
 func newHWICSContext(entries []namedZipFile) *hwicsContext {
@@ -612,10 +643,14 @@ func (c *hwicsContext) loadPidMeta() {
 	}
 	data, err := readZipEntryBytes(f, maxTOCXMLBytes)
 	if err != nil {
+		logger.Warn("读取 HWICS pid_meta.xml 失败，动态目录节点可能不完整",
+			zap.String("entry", hwicsPidMetaPath), zap.Error(err))
 		return
 	}
 	root, err := parseXMLTree(data)
 	if err != nil {
+		logger.Warn("解析 HWICS pid_meta.xml 失败，动态目录节点可能不完整",
+			zap.String("entry", hwicsPidMetaPath), zap.Error(err))
 		return
 	}
 	var walk func(*xmlElem)
@@ -662,10 +697,14 @@ func (c *hwicsContext) loadTopicMeta() {
 	}
 	data, err := readZipEntryBytes(f, maxTOCXMLBytes)
 	if err != nil {
+		logger.Warn("读取 HWICS topic_meta.xml 失败，目录标题/链接可能不完整",
+			zap.String("entry", hwicsMetaPath), zap.Error(err))
 		return
 	}
 	root, err := parseXMLTree(data)
 	if err != nil {
+		logger.Warn("解析 HWICS topic_meta.xml 失败，目录标题/链接可能不完整",
+			zap.String("entry", hwicsMetaPath), zap.Error(err))
 		return
 	}
 	c.meta = parseHWICSTopicMeta(root)
@@ -772,10 +811,12 @@ func (c *hwicsContext) expandMapFile(f *zip.File, key string, visited map[string
 	defer delete(visited, key)
 	data, err := readZipEntryBytes(f, maxTOCXMLBytes)
 	if err != nil {
+		logger.Warn("读取 HWICS 目录 map 文件失败，已跳过该节点", zap.String("entry", key), zap.Error(err))
 		return nil
 	}
 	root, err := parseXMLTree(data)
 	if err != nil {
+		logger.Warn("解析 HWICS 目录 map XML 失败，已跳过该节点", zap.String("entry", key), zap.Error(err))
 		return nil
 	}
 	return c.expandMapElement(root, visited, depth)
@@ -1009,10 +1050,12 @@ func (c *hwicsContext) fallbackMapTOC(entries []namedZipFile) ([]TOCNode, error)
 	for _, e := range maps {
 		data, err := readZipEntryBytes(e.f, maxTOCXMLBytes)
 		if err != nil {
+			logger.Warn("扫描 HWICS 目录 map 引用关系时读取条目失败", zap.String("entry", e.name), zap.Error(err))
 			continue
 		}
 		root, err := parseXMLTree(data)
 		if err != nil {
+			logger.Warn("扫描 HWICS 目录 map 引用关系时解析 XML 失败", zap.String("entry", e.name), zap.Error(err))
 			continue
 		}
 		var walk func(*xmlElem)
@@ -1068,7 +1111,12 @@ func (m *ReaderManager) ReadAsset(libID, assetPath string) ([]byte, string, erro
 	defer m.releaseZip(entry)
 	data, ct, err := readAssetFromZip(&entry.zr.Reader, safePath)
 	if err != nil {
-		logger.Debug("离线阅读器读取资源未命中", zap.String("libId", libID), zap.String("safePath", safePath), zap.Error(err))
+		if errors.Is(err, errAssetNotFound) {
+			logger.Debug("离线阅读器读取资源未命中", zap.String("libId", libID), zap.String("safePath", safePath), zap.Error(err))
+		} else {
+			logger.Warn("离线阅读器读取资源失败（文档包可能损坏或资源超出大小上限）",
+				zap.String("libId", libID), zap.String("safePath", safePath), zap.Error(err))
+		}
 		return nil, "", err
 	}
 	return data, ct, nil
@@ -1103,7 +1151,7 @@ func readAssetFromZip(zr *zip.Reader, safePath string) ([]byte, string, error) {
 		f = findZipEntry(zr, "resources/"+safePath)
 	}
 	if f == nil {
-		return nil, "", fmt.Errorf("包内未找到资源: %s", safePath)
+		return nil, "", fmt.Errorf("%w: %s", errAssetNotFound, safePath)
 	}
 	rc, err := f.Open()
 	if err != nil {

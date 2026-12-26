@@ -65,10 +65,15 @@ func (h *ServerHandler) UpdateProxyConfig(c *gin.Context) {
 		KeepExistingPass bool   `json:"keepExistingPass"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
-	logger.Info("API 更新代理配置", zap.String("mode", req.Mode), zap.String("url", req.URL))
+	logger.Info("API 更新代理配置",
+		zap.String("mode", req.Mode),
+		zap.String("url", sanitizeURLForLog(req.URL)),
+		zap.Bool("authProvided", req.User != "" || req.Password != ""),
+		zap.Bool("keepExistingPass", req.KeepExistingPass),
+	)
 	if err := h.proxyMgr.Update(req.Mode, req.URL, req.User, req.Password, req.KeepExistingPass); err != nil {
 		fail(c, 400, err.Error())
 		return
@@ -91,7 +96,7 @@ func (h *ServerHandler) TestProxyConfig(c *gin.Context) {
 	}
 	if c.Request.Body != nil {
 		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-			fail(c, 400, "代理测试请求参数格式错误: "+err.Error())
+			failWithFields(c, 400, "代理测试请求参数格式错误: "+err.Error(), errorField(err))
 			return
 		}
 	}
@@ -110,13 +115,31 @@ func (h *ServerHandler) TestProxyConfig(c *gin.Context) {
 	}
 	status, latencyMs, err := h.proxyMgr.TestProxyWithConfig(c.Request.Context(), draft, req.KeepExistingPass, req.TestURL)
 	if err != nil {
+		fields := []zap.Field{
+			zap.String("mode", req.Mode),
+			zap.String("proxyUrl", sanitizeURLForLog(req.URL)),
+			zap.String("testUrl", sanitizeURLForLog(req.TestURL)),
+			zap.Bool("usingSavedConfig", draft == nil),
+			zap.Bool("keepExistingPass", req.KeepExistingPass),
+			zap.Int("statusCode", status),
+			zap.Int64("latencyMs", latencyMs),
+			errorField(err),
+		}
 		if errors.Is(err, proxy.ErrInvalidProxyTestInput) {
-			fail(c, 400, err.Error())
+			failWithFields(c, 400, err.Error(), fields...)
 			return
 		}
-		fail(c, 502, err.Error())
+		failWithFields(c, 502, err.Error(), fields...)
 		return
 	}
+	logger.Info("API 代理连通性测试成功",
+		zap.String("mode", req.Mode),
+		zap.String("proxyUrl", sanitizeURLForLog(req.URL)),
+		zap.String("testUrl", sanitizeURLForLog(req.TestURL)),
+		zap.Bool("usingSavedConfig", draft == nil),
+		zap.Int("statusCode", status),
+		zap.Int64("latencyMs", latencyMs),
+	)
 	success(c, gin.H{"statusCode": status, "latencyMs": latencyMs})
 }
 
@@ -191,7 +214,7 @@ func (h *ServerHandler) GetHOUPFiles(c *gin.Context) {
 	var req houp.SoftwareFileSearchReq
 	if c.Request.Method == http.MethodPost {
 		if err := c.ShouldBindJSON(&req); err != nil {
-			fail(c, 400, "参数格式错误")
+			failWithFields(c, 400, "参数格式错误", errorField(err))
 			return
 		}
 	} else {
@@ -220,7 +243,7 @@ func (h *ServerHandler) ApplyHOUPSoftwareFile(c *gin.Context) {
 	}
 	var req houp.SoftwareApplyReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	raw, err := h.houpClient.ApplySoftwareFile(c.Request.Context(), req)
@@ -241,7 +264,7 @@ func (h *ServerHandler) GetHOUPApplyFiles(c *gin.Context) {
 		ApplyNum string `json:"applyNum"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.ApplyNum) == "" {
-		fail(c, 400, "applyNum 不能为空")
+		failWithFields(c, 400, "applyNum 不能为空", errorField(err))
 		return
 	}
 	raw, err := h.houpClient.GetApplyFiles(c.Request.Context(), req.Domain, req.ApplyNum)
@@ -272,7 +295,7 @@ func (h *ServerHandler) GetHOUPDocTypes(c *gin.Context) {
 	}
 	var req houp.SoftwareDocTypeReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	raw, err := h.houpClient.GetDocumentTypes(c.Request.Context(), req)
@@ -310,7 +333,7 @@ func (h *ServerHandler) GetHOUPDocDetails(c *gin.Context) {
 	}
 	var payload interface{}
 	if err := c.ShouldBindJSON(&payload); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	raw, err := h.houpClient.GetDocDetails(c.Request.Context(), payload)
@@ -322,7 +345,9 @@ func (h *ServerHandler) GetHOUPDocDetails(c *gin.Context) {
 }
 
 func (h *ServerHandler) GetHOUPVersionProperties(c *gin.Context) {
-	h.houpQueryPassthrough(c, func(q url.Values) (interface{}, error) { return h.houpClient.GetVersionProperties(c.Request.Context(), q) })
+	h.houpQueryPassthrough(c, func(q url.Values) (interface{}, error) {
+		return h.houpClient.GetVersionProperties(c.Request.Context(), q)
+	})
 }
 
 func (h *ServerHandler) GetHOUPSoftVersions(c *gin.Context) {
@@ -332,7 +357,7 @@ func (h *ServerHandler) GetHOUPSoftVersions(c *gin.Context) {
 	}
 	var payload interface{}
 	if err := c.ShouldBindJSON(&payload); err != nil {
-		fail(c, 400, "参数格式错误")
+		failWithFields(c, 400, "参数格式错误", errorField(err))
 		return
 	}
 	raw, err := h.houpClient.GetSoftVersions(c.Request.Context(), payload)
@@ -349,17 +374,24 @@ func (h *ServerHandler) DownloadHOUPSoftware(c *gin.Context) {
 		DownloadURL string `json:"downloadUrl"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.DownloadURL == "" {
-		fail(c, 400, "downloadUrl 不能为空")
+		failWithFields(c, 400, "downloadUrl 不能为空", errorField(err))
 		return
 	}
 	if !browserdl.IsAllowedDownloadURL(req.DownloadURL) {
-		fail(c, 403, "拒绝非华为白名单域名直链")
+		failWithFields(c, 403, "拒绝非华为白名单域名直链",
+			zap.String("fileName", req.FileName),
+			zap.String("url", sanitizeURLForLog(req.DownloadURL)),
+		)
 		return
 	}
-	logger.Info("API 入队 HOUP 软件直链下载", zap.String("fileName", req.FileName), zap.String("url", req.DownloadURL))
+	logger.Info("API 入队 HOUP 软件直链下载", zap.String("fileName", req.FileName), zap.String("url", sanitizeURLForLog(req.DownloadURL)))
 	task, err := h.downManager.AddDirectURLTask(req.FileName, req.DownloadURL, "", "houp")
 	if err != nil {
-		fail(c, 500, err.Error())
+		failWithFields(c, 500, err.Error(),
+			zap.String("fileName", req.FileName),
+			zap.String("url", sanitizeURLForLog(req.DownloadURL)),
+			errorField(err),
+		)
 		return
 	}
 	success(c, task)
@@ -447,13 +479,16 @@ func (h *ServerHandler) VerifyLocalFile(c *gin.Context) {
 		SigPath  string `json:"sigPath"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.FilePath == "" || req.SigPath == "" {
-		fail(c, 400, "请提供 filePath 和 sigPath")
+		failWithFields(c, 400, "请提供 filePath 和 sigPath", errorField(err))
 		return
 	}
 	// 安全约束：严格校验路径（含 Win32 尾随空格/点号与符号链接）均落在下载目录内
 	base := config.GetConfig().DownloadDir
 	if !isPathConfinedToBase(base, req.FilePath) || !isPathConfinedToBase(base, req.SigPath) {
-		fail(c, 403, "仅允许校验下载目录内的文件")
+		failWithFields(c, 403, "仅允许校验下载目录内的文件",
+			zap.String("filePath", req.FilePath),
+			zap.String("sigPath", req.SigPath),
+		)
 		return
 	}
 	success(c, h.verifier.VerifyFile(req.FilePath, req.SigPath))
@@ -469,6 +504,7 @@ func (h *ServerHandler) UpdateCRL(c *gin.Context) {
 		fail(c, 502, err.Error())
 		return
 	}
+	logger.Info("API 更新 CRL 完成", zap.Int("revokedCount", cnt))
 	success(c, gin.H{"revokedCount": cnt})
 }
 
@@ -486,7 +522,7 @@ func (h *ServerHandler) GetFavorites(c *gin.Context) {
 func (h *ServerHandler) AddFavorite(c *gin.Context) {
 	var fav store.FavoriteDoc
 	if err := c.ShouldBindJSON(&fav); err != nil || strings.TrimSpace(fav.NID) == "" {
-		fail(c, 400, "nid 不能为空")
+		failWithFields(c, 400, "nid 不能为空", errorField(err))
 		return
 	}
 	now := time.Now()
@@ -525,7 +561,7 @@ func (h *ServerHandler) RunScheduleJob(c *gin.Context) {
 	logger.Info("API 手动触发定时巡检任务", zap.String("job", c.Param("job")))
 	msg, err := h.scheduler.TriggerJob(c.Request.Context(), c.Param("job"))
 	if err != nil {
-		fail(c, 400, err.Error())
+		failWithFields(c, 400, err.Error(), zap.String("job", c.Param("job")), errorField(err))
 		return
 	}
 	success(c, gin.H{"message": msg, "jobs": h.scheduler.GetStatuses()})
@@ -555,12 +591,21 @@ func (h *ServerHandler) GetReaderTOC(c *gin.Context) {
 
 func (h *ServerHandler) GetReaderAsset(c *gin.Context) {
 	if h.readerMgr == nil {
+		logger.Warn("离线阅读器未初始化，拒绝资源请求",
+			zap.String("libId", c.Param("libId")),
+			zap.String("assetPath", strings.TrimPrefix(c.Param("filepath"), "/")),
+		)
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 		return
 	}
 	assetPath := strings.TrimPrefix(c.Param("filepath"), "/")
 	data, ct, err := h.readerMgr.ReadAsset(c.Param("libId"), assetPath)
 	if err != nil {
+		logger.Debug("读取离线文档库资源失败",
+			zap.String("libId", c.Param("libId")),
+			zap.String("assetPath", assetPath),
+			errorField(err),
+		)
 		c.String(http.StatusNotFound, err.Error())
 		return
 	}

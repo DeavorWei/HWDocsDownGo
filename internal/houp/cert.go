@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"hwdocsdown/internal/auth"
 	"hwdocsdown/internal/config"
@@ -30,11 +32,11 @@ import (
 )
 
 const (
-	DefaultCertID       = "houp-client-default"
-	DefaultIssueURL     = "https://houp.huawei.com/clientservice/v1/cert/icslite/issue"
-	DefaultRenewURL     = "https://s.houp.huawei.com/clientservice/v1/cert/renew"
-	settingClientMark   = "houp_client_mark"
-	certRenewHorizon    = 30 * 24 * time.Hour
+	DefaultCertID     = "houp-client-default"
+	DefaultIssueURL   = "https://houp.huawei.com/clientservice/v1/cert/icslite/issue"
+	DefaultRenewURL   = "https://s.houp.huawei.com/clientservice/v1/cert/renew"
+	settingClientMark = "houp_client_mark"
+	certRenewHorizon  = 30 * 24 * time.Hour
 )
 
 // CertStatus 证书脱敏状态（不含任何私钥/PEM）
@@ -69,6 +71,7 @@ type CertManager struct {
 func generateRandomClientMark() string {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
+		logger.Warn("生成随机 HOUP clientMark 失败，回退为设备派生标识", zap.Error(err))
 		return FormatClientMark("")
 	}
 	return hex.EncodeToString(buf) + "Lite"
@@ -76,11 +79,16 @@ func generateRandomClientMark() string {
 
 func resolvePersistentClientMark(repo *store.Repository, fallbackDeviceID string) string {
 	if repo != nil {
-		if existing := strings.TrimSpace(repo.GetSetting(settingClientMark, "")); len(existing) == 36 && strings.HasSuffix(existing, "Lite") {
-			return existing
+		if existing := strings.TrimSpace(repo.GetSetting(settingClientMark, "")); existing != "" {
+			if len(existing) == 36 && strings.HasSuffix(existing, "Lite") {
+				return existing
+			}
+			logger.Warn("本地 HOUP clientMark 格式无效，将重新生成", zap.Int("existingLength", len(existing)))
 		}
 		mark := generateRandomClientMark()
-		_ = repo.SetSetting(settingClientMark, mark)
+		if err := repo.SetSetting(settingClientMark, mark); err != nil {
+			logger.Warn("持久化 HOUP clientMark 失败，重启后可能重新签发客户端证书", zap.Error(err))
+		}
 		return mark
 	}
 	return FormatClientMark(fallbackDeviceID)
@@ -125,6 +133,9 @@ func sanitizeCookieHeader(raw string) string {
 func NewCertManager(repo *store.Repository, deviceID string) *CertManager {
 	if deviceID == "" {
 		deviceID = auth.GetDeviceID()
+	}
+	if repo == nil {
+		logger.Warn("HOUP 证书管理器未配置本地存储，签发的证书不会持久化，重启后需重新签发")
 	}
 	clientMark := resolvePersistentClientMark(repo, deviceID)
 	cm := &CertManager{
@@ -196,30 +207,64 @@ func (cm *CertManager) loadFromRepo() {
 		return
 	}
 	rec, err := cm.repo.GetCertificate(DefaultCertID)
-	if err != nil || rec == nil || rec.CertPEM == "" || rec.KeyPEMEnc == "" {
-		logger.Debug("未从本地数据库加载到 HOUP mTLS 证书（尚未签发或记录为空）")
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			logger.Debug("未从本地数据库加载到 HOUP mTLS 证书（尚未签发）")
+		} else {
+			logger.Warn("读取本地 HOUP 客户端证书记录失败，将视为未签发",
+				zap.String("certId", DefaultCertID),
+				zap.String("deviceId", cm.deviceID),
+				zap.Error(err),
+			)
+		}
+		return
+	}
+	if rec == nil || rec.CertPEM == "" || rec.KeyPEMEnc == "" {
+		logger.Debug("本地 HOUP mTLS 证书记录为空（证书或私钥缺失），需重新签发",
+			zap.String("certId", DefaultCertID),
+			zap.Bool("hasCertPem", rec != nil && rec.CertPEM != ""),
+			zap.Bool("hasKeyPem", rec != nil && rec.KeyPEMEnc != ""),
+		)
 		return
 	}
 	keyPEM, err := auth.DecryptSecret(rec.KeyPEMEnc)
 	if err != nil {
-		logger.Warn("解密本地 HOUP 客户端证书私钥失败，需重新签发", zap.Error(err))
+		logger.Warn("解密本地 HOUP 客户端证书私钥失败，需重新签发",
+			zap.String("certId", DefaultCertID),
+			zap.String("deviceId", cm.deviceID),
+			zap.Int("ciphertextBytes", len(rec.KeyPEMEnc)),
+			zap.Error(err),
+		)
 		return
 	}
 	tlsCert, err := tls.X509KeyPair([]byte(rec.CertPEM), []byte(keyPEM))
 	if err != nil {
-		logger.Warn("解析本地 HOUP 客户端证书与私钥对失败，需重新签发", zap.Error(err))
+		logger.Warn("解析本地 HOUP 客户端证书与私钥对失败，需重新签发",
+			zap.String("certId", DefaultCertID),
+			zap.String("subject", rec.Subject),
+			zap.Error(err),
+		)
 		return
 	}
 	if len(tlsCert.Certificate) > 0 {
-		if x509Cert, pErr := x509.ParseCertificate(tlsCert.Certificate[0]); pErr == nil {
+		x509Cert, pErr := x509.ParseCertificate(tlsCert.Certificate[0])
+		if pErr == nil {
 			if !matchesExpectedSubject(x509Cert, cm.deviceID) {
 				logger.Warn("本地 HOUP 客户端证书 Subject CN 与当前 clientMark 不一致，忽略旧证书需重新签发",
+					zap.String("certId", DefaultCertID),
 					zap.String("certCN", x509Cert.Subject.CommonName),
 					zap.String("expectedCN", cm.deviceID),
 				)
 				return
 			}
+		} else {
+			logger.Warn("解析本地 HOUP 客户端证书 X.509 内容失败，跳过 Subject 校验",
+				zap.String("certId", DefaultCertID),
+				zap.Error(pErr),
+			)
 		}
+	} else {
+		logger.Warn("本地 HOUP 客户端证书链为空，跳过 Subject 校验", zap.String("certId", DefaultCertID))
 	}
 	cm.mu.Lock()
 	cm.tlsCert = &tlsCert
@@ -316,6 +361,10 @@ func (cm *CertManager) RenewCert(ctx context.Context) (*CertStatus, error) {
 	hasCert := cm.tlsCert != nil
 	cm.mu.RUnlock()
 	if !hasCert {
+		logger.Warn("尝试续期 HOUP 客户端证书，但当前未持有有效证书",
+			zap.String("endpoint", cm.renewURL),
+			zap.String("deviceId", cm.deviceID),
+		)
 		return nil, fmt.Errorf("当前未持有有效的 HOUP 客户端证书，无法续期，请先执行签发")
 	}
 	logger.Info("开始向 HOUP 续期 mTLS 客户端证书",
@@ -339,7 +388,18 @@ func (cm *CertManager) EnsureValidCert(ctx context.Context) error {
 	defer cm.renewMu.Unlock()
 	st = cm.GetStatus()
 	if !st.HasCert || !st.NeedsRenew {
+		logger.Debug("HOUP 客户端证书续期检查通过（无需续期或已由其他请求完成）",
+			zap.String("deviceId", st.DeviceID),
+			zap.Bool("hasCert", st.HasCert),
+			zap.Bool("needsRenew", st.NeedsRenew),
+		)
 		return nil
+	}
+	if !st.NotAfter.IsZero() && time.Now().After(st.NotAfter) {
+		logger.Warn("HOUP 客户端证书已过期，将尝试用现有证书发起续期（可能因 mTLS 握手失败）",
+			zap.String("deviceId", st.DeviceID),
+			zap.Time("notAfter", st.NotAfter),
+		)
 	}
 	_, err := cm.RenewCert(ctx)
 	return err
@@ -449,11 +509,13 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 		"certReqFile": string(csrPEM),
 	})
 	if err != nil {
+		logger.Error("编码 HOUP CSR 请求体失败", zap.String("endpoint", endpoint), zap.Error(err))
 		return nil, fmt.Errorf("编码 CSR 请求体失败: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
+		logger.Error("构造 HOUP CSR 请求失败", zap.String("endpoint", endpoint), zap.Error(err))
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -478,6 +540,7 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 	logger.Debug("发送 HOUP 证书签发/续期 HTTP 请求",
 		zap.String("endpoint", endpoint),
 		zap.Bool("useMTLS", useMTLS),
+		zap.Bool("hasCert", cm.GetStatus().HasCert),
 		zap.Bool("hasSsoCookie", hasSSO),
 		zap.Bool("hasCustomCookie", hasCustom),
 		zap.Int("payloadBytes", len(payloadBytes)),
@@ -489,6 +552,10 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 	if err != nil {
 		logger.Error("请求 HOUP 证书服务网络失败",
 			zap.String("endpoint", endpoint),
+			zap.Bool("useMTLS", useMTLS),
+			zap.Bool("hasCert", cm.GetStatus().HasCert),
+			zap.Bool("hasSsoCookie", hasSSO),
+			zap.Bool("hasCustomCookie", hasCustom),
 			zap.Duration("latency", latency),
 			zap.Error(err),
 		)
@@ -501,6 +568,8 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 		logger.Error("读取 HOUP 证书服务响应体失败",
 			zap.String("endpoint", endpoint),
 			zap.Int("status", resp.StatusCode),
+			zap.Bool("useMTLS", useMTLS),
+			zap.Duration("latency", latency),
 			zap.Error(err),
 		)
 		return nil, err
@@ -554,11 +623,25 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 		)
 		return nil, fmt.Errorf("HOUP 签发证书需要华为账号登录态 (HTTP %d, code=%s: %s)，请先在【系统设置】中通过华为账号登录或粘贴已登录的 Cookie 后重试", resp.StatusCode, codeStr, errDetail)
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		logger.Warn("HOUP 证书服务返回非 2xx 响应",
+			zap.String("endpoint", endpoint),
+			zap.Int("status", resp.StatusCode),
+			zap.String("code", codeStr),
+			zap.String("detail", errDetail),
+			zap.Bool("useMTLS", useMTLS),
+			zap.Bool("hasSsoCookie", hasSSO),
+			zap.Bool("hasCustomCookie", hasCustom),
+		)
+	}
 
 	if parseErr != nil {
 		logger.Error("解析 HOUP 证书 JSON 响应失败",
 			zap.String("endpoint", endpoint),
 			zap.Int("status", resp.StatusCode),
+			zap.String("code", codeStr),
+			zap.Bool("useMTLS", useMTLS),
+			zap.Duration("latency", latency),
 			zap.String("bodySnippet", truncateSnippet(string(body), 300)),
 			zap.Error(parseErr),
 		)
@@ -576,6 +659,10 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 			zap.String("code", codeStr),
 			zap.String("detail", errDetail),
 			zap.String("action", strings.TrimSpace(env.Action)),
+			zap.Bool("useMTLS", useMTLS),
+			zap.Bool("hasSsoCookie", hasSSO),
+			zap.Bool("hasCustomCookie", hasCustom),
+			zap.Duration("latency", latency),
 			zap.String("bodySnippet", truncateSnippet(string(body), 400)),
 		)
 		if codeStr != "" {
@@ -587,7 +674,12 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 
 	tlsCert, err := tls.X509KeyPair([]byte(certPEMStr), keyPEM)
 	if err != nil {
-		logger.Error("校验 HOUP 签发证书与本地私钥失败", zap.Error(err))
+		logger.Error("校验 HOUP 签发证书与本地私钥失败",
+			zap.String("endpoint", endpoint),
+			zap.Int("status", resp.StatusCode),
+			zap.String("code", codeStr),
+			zap.Error(err),
+		)
 		return nil, fmt.Errorf("校验签发证书与私钥失败: %w", err)
 	}
 	var notBefore, notAfter time.Time
@@ -595,9 +687,20 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 	if len(tlsCert.Certificate) > 0 {
 		x509Cert, pErr := x509.ParseCertificate(tlsCert.Certificate[0])
 		if pErr != nil {
+			logger.Error("解析 HOUP 签发 X509 证书失败",
+				zap.String("endpoint", endpoint),
+				zap.Int("status", resp.StatusCode),
+				zap.String("code", codeStr),
+				zap.Error(pErr),
+			)
 			return nil, fmt.Errorf("解析 HOUP 签发 X509 证书失败: %w", pErr)
 		}
 		if !matchesExpectedSubject(x509Cert, cm.deviceID) {
+			logger.Error("HOUP 签发证书 Subject 不符合预期，拒绝安装证书",
+				zap.String("endpoint", endpoint),
+				zap.String("subject", x509Cert.Subject.String()),
+				zap.String("expectedCN", cm.deviceID),
+			)
 			return nil, fmt.Errorf("HOUP 签发证书 Subject 不符合预期 (got=%q, expectedCN=%q)", x509Cert.Subject.String(), cm.deviceID)
 		}
 		notBefore = x509Cert.NotBefore
@@ -624,7 +727,11 @@ func (cm *CertManager) submitCSR(ctx context.Context, endpoint string, keyPEM, c
 	}
 	if cm.repo != nil {
 		if err := cm.repo.SaveCertificate(rec); err != nil {
-			logger.Error("持久化 HOUP 客户端证书到数据库失败", zap.Error(err))
+			logger.Error("持久化 HOUP 客户端证书到数据库失败",
+				zap.String("certId", DefaultCertID),
+				zap.String("deviceId", cm.deviceID),
+				zap.Error(err),
+			)
 			return nil, err
 		}
 	}

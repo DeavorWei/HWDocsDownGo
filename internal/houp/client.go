@@ -55,6 +55,7 @@ type SoftwareDocTypeReq struct {
 	VersionName     string `json:"versionName,omitempty"`
 	Lang            string `json:"lang"`
 }
+
 // Client 封装 HOUP 软件搜索与文档关联接口（支持 mTLS 证书、自动续期与动态代理）
 type Client struct {
 	certMgr    *CertManager
@@ -200,7 +201,11 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 	// 对齐 CertificateInterceptor：在 HOUP 请求前以单飞方式自动检查并续期临近过期证书
 	if useMTLS && c.certMgr != nil {
 		if err := c.certMgr.EnsureValidCert(ctx); err != nil {
-			logger.Warn("HOUP 请求前自动续期证书失败（将继续尝试使用当前证书）", zap.Error(err))
+			logger.Warn("HOUP 请求前自动续期证书失败（将继续尝试使用当前证书）",
+				zap.String("method", method),
+				zap.String("url", fullURL),
+				zap.Error(err),
+			)
 		}
 	}
 
@@ -209,6 +214,11 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 	if payload != nil {
 		b, err := json.Marshal(payload)
 		if err != nil {
+			logger.Error("序列化 HOUP 请求体失败",
+				zap.String("method", method),
+				zap.String("url", fullURL),
+				zap.Error(err),
+			)
 			return nil, err
 		}
 		bodyBytes = len(b)
@@ -216,6 +226,11 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
+		logger.Error("构造 HOUP 请求失败",
+			zap.String("method", method),
+			zap.String("url", fullURL),
+			zap.Error(err),
+		)
 		return nil, err
 	}
 	req.Header.Set("lang", "zh")
@@ -224,15 +239,19 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}
+	var hasSSOCookie, hasCustomCookie bool
 	if useMTLS {
-		cookieStr, _, _ := buildHOUPCookie(c.authProv)
+		cookieStr, sso, custom := buildHOUPCookie(c.authProv)
+		hasSSOCookie, hasCustomCookie = sso, custom
 		if cookieStr != "" {
 			req.Header.Set("Cookie", cookieStr)
 		}
 	}
+	hasSSOUUID := false
 	if c.authProv != nil && strings.Contains(fullURL, "/icsliteweb/") {
 		if uuid := c.authProv.GetSSOUUID(); uuid != "" {
 			req.Header.Set("ssouuid", uuid)
+			hasSSOUUID = true
 		}
 	}
 
@@ -243,6 +262,9 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 		zap.Int("payloadBytes", bodyBytes),
 		zap.Bool("useMTLS", useMTLS),
 		zap.Bool("hasCert", hasCert),
+		zap.Bool("hasSsoCookie", hasSSOCookie),
+		zap.Bool("hasCustomCookie", hasCustomCookie),
+		zap.Bool("hasSsoUuid", hasSSOUUID),
 	)
 
 	start := time.Now()
@@ -252,7 +274,10 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 		logger.Error("HOUP 接口网络请求失败",
 			zap.String("method", method),
 			zap.String("url", fullURL),
+			zap.Bool("useMTLS", useMTLS),
 			zap.Bool("hasCert", hasCert),
+			zap.Bool("hasSsoCookie", hasSSOCookie),
+			zap.Bool("hasCustomCookie", hasCustomCookie),
 			zap.Duration("latency", latency),
 			zap.Error(err),
 		)
@@ -261,7 +286,13 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
 	if err != nil {
-		logger.Error("读取 HOUP 响应失败", zap.String("url", fullURL), zap.Error(err))
+		logger.Error("读取 HOUP 响应失败",
+			zap.String("method", method),
+			zap.String("url", fullURL),
+			zap.Int("status", resp.StatusCode),
+			zap.Duration("latency", latency),
+			zap.Error(err),
+		)
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -285,7 +316,10 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 			zap.Int("status", resp.StatusCode),
 			zap.String("code", codeStr),
 			zap.String("detail", detail),
+			zap.Bool("useMTLS", useMTLS),
 			zap.Bool("hasCert", hasCert),
+			zap.Bool("hasSsoCookie", hasSSOCookie),
+			zap.Bool("hasCustomCookie", hasCustomCookie),
 			zap.Duration("latency", latency),
 		)
 		if resp.StatusCode == http.StatusUnauthorized {
@@ -297,10 +331,33 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, payload int
 		return nil, fmt.Errorf("HOUP HTTP 错误: %d", resp.StatusCode)
 	}
 
+	var (
+		result    json.RawMessage
+		unwrapErr error
+	)
 	if isServiceResp {
-		return unwrapServiceResponseEnvelope(data)
+		result, unwrapErr = unwrapServiceResponseEnvelope(data)
+	} else {
+		result, unwrapErr = unwrapHOUPEnvelope(data)
 	}
-	return unwrapHOUPEnvelope(data)
+	if unwrapErr != nil {
+		logger.Warn("HOUP 接口业务返回失败",
+			zap.String("method", method),
+			zap.String("url", fullURL),
+			zap.Int("status", resp.StatusCode),
+			zap.Duration("latency", latency),
+			zap.Error(unwrapErr),
+		)
+		return nil, unwrapErr
+	}
+	logger.Debug("HOUP 接口请求完成",
+		zap.String("method", method),
+		zap.String("url", fullURL),
+		zap.Int("status", resp.StatusCode),
+		zap.Int("responseBytes", len(data)),
+		zap.Duration("latency", latency),
+	)
+	return result, nil
 }
 
 func (c *Client) GetProductLines(ctx context.Context, query url.Values) (json.RawMessage, error) {
@@ -397,10 +454,12 @@ func (c *Client) Suggest(ctx context.Context, domain, keyword string, size int) 
 		domain = "2"
 	}
 	if domain != "1" && domain != "2" {
+		logger.Warn("HOUP 搜索请求 domain 参数无效", zap.String("domain", domain))
 		return nil, fmt.Errorf("无效的 domain 参数 %q（仅允许 1=运营商 或 2=企业）", domain)
 	}
 	kw := strings.TrimSpace(keyword)
 	if kw == "" {
+		logger.Warn("HOUP 搜索请求 keyword 为空")
 		return nil, fmt.Errorf("keyword 不能为空")
 	}
 	q := url.Values{}

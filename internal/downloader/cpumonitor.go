@@ -5,6 +5,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 const (
@@ -30,15 +34,19 @@ func NewCPUMonitor(enabled bool) *CPUMonitor {
 }
 
 func (m *CPUMonitor) SetEnabled(enabled bool) {
+	prev := m.enabled.Load()
 	m.enabled.Store(enabled)
 	if !enabled {
 		m.throttled.Store(false)
+	}
+	if prev != enabled {
+		logger.Info("CPU 退避保护开关已变更", zap.Bool("enabled", enabled))
 	}
 }
 
 func (m *CPUMonitor) Start() {
 	m.startOnce.Do(func() {
-		go m.loop()
+		logger.SafeGo("cpu-monitor", m.loop)
 	})
 }
 
@@ -91,9 +99,13 @@ func (m *CPUMonitor) recordSample(pct float64, window *[cpuSampleWindowLen]float
 	// 对齐 ICSLite CpuMonitorThread：每次采样均按当前窗口均值截断取整比较（严格 >70 限速，<50 恢复）
 	avgInt := int(avg)
 	if avgInt > cpuThrottleHigh {
-		m.throttled.Store(true)
+		if m.throttled.CompareAndSwap(false, true) {
+			logger.Info("CPU 占用过高，启用下载退避", zap.Float64("cpuPercent", avg), zap.Int("highThreshold", cpuThrottleHigh))
+		}
 	} else if avgInt < cpuThrottleLow {
-		m.throttled.Store(false)
+		if m.throttled.CompareAndSwap(true, false) {
+			logger.Info("CPU 占用回落，解除下载退避", zap.Float64("cpuPercent", avg), zap.Int("lowThreshold", cpuThrottleLow))
+		}
 	}
 }
 
@@ -103,6 +115,7 @@ func (m *CPUMonitor) loop() {
 	prevIdle, prevKernel, prevUser, ok := sampleCPUTimes()
 	var window [cpuSampleWindowLen]float64
 	var sampleCount, sampleIdx int
+	var sampleWarnLogged bool
 	for {
 		select {
 		case <-m.stopChan:
@@ -113,6 +126,10 @@ func (m *CPUMonitor) loop() {
 			}
 			idle, kernel, user, okNow := sampleCPUTimes()
 			if !ok || !okNow {
+				if m.enabled.Load() && !sampleWarnLogged {
+					sampleWarnLogged = true
+					logger.Warn("CPU 时间采样不可用，CPU 退避保护无法生效")
+				}
 				prevIdle, prevKernel, prevUser, ok = idle, kernel, user, okNow
 				continue
 			}

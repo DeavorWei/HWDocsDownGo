@@ -2,6 +2,7 @@ package verify
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,9 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"go.uber.org/zap"
+
+	"hwdocsdown/internal/logger"
 )
 
 func loadDefaultPGPKeyRing() (openpgp.EntityList, error) {
@@ -89,6 +93,11 @@ func VerifyPGPDetachedFile(filePath, sigPath string, customKeyRing openpgp.Entit
 		var err error
 		kr, err = loadDefaultPGPKeyRing()
 		if err != nil {
+			logger.Warn("加载内置华为 OpenPGP 公钥环失败",
+				zap.String("filePath", filePath),
+				zap.String("sigPath", sigPath),
+				zap.Error(err),
+			)
 			return "", err
 		}
 	}
@@ -115,9 +124,31 @@ func VerifyPGPDetachedFile(filePath, sigPath string, customKeyRing openpgp.Entit
 			keyID = (keyID << 8) | uint64(fp[i])
 		}
 	}
+	logger.Debug("OpenPGP 签名包解析完成",
+		zap.String("filePath", filePath),
+		zap.String("sigPath", sigPath),
+		zap.String("keyId", fmt.Sprintf("%016X", keyID)),
+		zap.String("issuerFingerprint", hex.EncodeToString(sig.IssuerFingerprint)),
+		zap.String("hash", sig.Hash.String()),
+		zap.Int("keyCount", len(kr)),
+	)
 
 	pubKey, signerName := findPGPKeyByIDIgnoreExpiry(kr, keyID)
 	if pubKey == nil {
+		knownKeyIDs := make([]string, 0, len(kr))
+		for _, entity := range kr {
+			if entity == nil || entity.PrimaryKey == nil {
+				continue
+			}
+			knownKeyIDs = append(knownKeyIDs, fmt.Sprintf("%016X", entity.PrimaryKey.KeyId))
+		}
+		logger.Warn("OpenPGP 签名未找到匹配的签发公钥",
+			zap.String("filePath", filePath),
+			zap.String("sigPath", sigPath),
+			zap.String("keyId", fmt.Sprintf("%016X", keyID)),
+			zap.String("issuerFingerprint", hex.EncodeToString(sig.IssuerFingerprint)),
+			zap.Strings("knownKeyIds", knownKeyIDs),
+		)
 		return "", fmt.Errorf("%w: 未在公钥环中找到匹配的签发 KeyID (%016X)", ErrSigInvalid, keyID)
 	}
 
@@ -137,6 +168,13 @@ func VerifyPGPDetachedFile(filePath, sigPath string, customKeyRing openpgp.Entit
 	}
 
 	if err := pubKey.VerifySignature(h, sig); err != nil {
+		logger.Warn("OpenPGP 签名校验失败",
+			zap.String("filePath", filePath),
+			zap.String("sigPath", sigPath),
+			zap.String("keyId", fmt.Sprintf("%016X", keyID)),
+			zap.String("signer", signerName),
+			zap.Error(err),
+		)
 		return "", fmt.Errorf("%w: OpenPGP 签名校验失败: %v", ErrSigInvalid, err)
 	}
 	return signerName, nil

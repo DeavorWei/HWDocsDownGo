@@ -521,7 +521,8 @@ func (c *ICSLiteClient) FetchDocInfos(ctx context.Context, prodName, prodVer, la
 		Message string          `json:"message"`
 		Data    json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(body, &envRaw); err == nil {
+	envelopeErr := json.Unmarshal(body, &envRaw)
+	if envelopeErr == nil {
 		if err := checkICSLiteEnvelopeCode(envRaw.Code, envRaw.Msg, envRaw.Message); err != nil {
 			logger.Warn("查询 ICSLite 文档包列表返回业务错误", zap.String("prodName", prodName), zap.Error(err))
 			return nil, err
@@ -547,11 +548,24 @@ func (c *ICSLiteClient) FetchDocInfos(ctx context.Context, prodName, prodVer, la
 				for i := range list {
 					normalizeLibInfoPlace(&list[i])
 				}
+				logger.Debug("获取 ICSLite 文档包列表成功(字符串包裹格式)", zap.String("prodName", prodName), zap.Int("count", len(list)))
 				return list, nil
 			} else {
+				logger.Warn("解析 ICSLite 文档包内层 JSON 失败",
+					zap.String("prodName", strings.TrimSpace(prodName)),
+					zap.String("prodVer", strings.TrimSpace(prodVer)),
+					zap.Int("bodyBytes", len(body)),
+					zap.Error(err3),
+				)
 				return nil, fmt.Errorf("解析 ICSLite 文档包内层 JSON 失败: %w", err3)
 			}
 		}
+		logger.Warn("解析 ICSLite 文档包响应 data 字段失败",
+			zap.String("prodName", strings.TrimSpace(prodName)),
+			zap.String("prodVer", strings.TrimSpace(prodVer)),
+			zap.Int("dataBytes", len(envRaw.Data)),
+			zap.Int("bodyBytes", len(body)),
+		)
 		return nil, fmt.Errorf("解析 ICSLite 文档包响应 data 字段失败")
 	}
 
@@ -560,8 +574,15 @@ func (c *ICSLiteClient) FetchDocInfos(ctx context.Context, prodName, prodVer, la
 		for i := range direct {
 			normalizeLibInfoPlace(&direct[i])
 		}
+		logger.Debug("获取 ICSLite 文档包列表成功(数组格式)", zap.String("prodName", strings.TrimSpace(prodName)), zap.Int("count", len(direct)))
 		return direct, nil
 	}
+	logger.Warn("解析 ICSLite 文档包列表 JSON 失败",
+		zap.String("prodName", strings.TrimSpace(prodName)),
+		zap.String("prodVer", strings.TrimSpace(prodVer)),
+		zap.Int("bodyBytes", len(body)),
+		zap.Error(envelopeErr),
+	)
 	return nil, fmt.Errorf("解析 ICSLite 文档包列表 JSON 失败")
 }
 
@@ -611,12 +632,21 @@ func (c *ICSLiteClient) FetchOfficeDocs(ctx context.Context, req OfficeQueryReq)
 	}
 	payload, err := json.Marshal(payloadMap)
 	if err != nil {
+		logger.Warn("编码 ICSLite Office 文档检索参数失败", zap.String("docName", req.DocName), zap.Error(err))
 		return nil, fmt.Errorf("编码 Office 检索参数失败: %w", err)
 	}
 
 	fullURL := c.baseURL + icsLiteOfficeDocsPath
 	body, err := c.doICSLiteReq(ctx, "POST", fullURL, payload, "application/json; charset=utf-8")
 	if err != nil {
+		logger.Warn("检索 ICSLite Office 文档请求失败",
+			zap.String("docName", req.DocName),
+			zap.String("lang", req.Lang),
+			zap.String("domainType", req.DomainType),
+			zap.Int("pageIndex", req.PageIndex),
+			zap.Int("pageSize", req.PageSize),
+			zap.Error(err),
+		)
 		return nil, fmt.Errorf("检索 Office 文档失败: %w", err)
 	}
 
@@ -631,9 +661,15 @@ func (c *ICSLiteClient) FetchOfficeDocs(ctx context.Context, req OfficeQueryReq)
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
+		logger.Warn("解析 ICSLite Office 文档列表 JSON 失败",
+			zap.String("docName", req.DocName),
+			zap.Int("bodyBytes", len(body)),
+			zap.Error(err),
+		)
 		return nil, fmt.Errorf("解析 Office 文档列表 JSON 失败: %w", err)
 	}
 	if err := checkICSLiteEnvelopeCode(env.Code, env.Msg, env.Message); err != nil {
+		logger.Warn("ICSLite Office 文档检索返回业务错误", zap.String("docName", req.DocName), zap.Error(err))
 		return nil, err
 	}
 
@@ -658,6 +694,13 @@ func (c *ICSLiteClient) FetchOfficeDocs(ctx context.Context, req OfficeQueryReq)
 		}
 		typeList = []OfficeTypeTerm{}
 	}
+	logger.Debug("ICSLite Office 文档检索成功",
+		zap.String("docName", req.DocName),
+		zap.String("domainType", req.DomainType),
+		zap.Int("pageIndex", req.PageIndex),
+		zap.Int("total", env.Data.Total),
+		zap.Int("rowCount", len(rows)),
+	)
 
 	return &OfficeQueryResp{
 		Total:    env.Data.Total,
@@ -675,6 +718,7 @@ func (c *ICSLiteClient) FetchDocInfosByNIDs(ctx context.Context, nids []string) 
 	fullURL := c.baseURL + icsLiteDocByNIDsPath
 	body, err := c.doICSLiteReq(ctx, "POST", fullURL, payload, "application/json; charset=utf-8")
 	if err != nil {
+		logger.Warn("按 NID 批量查询文档请求失败", zap.Int("nidCount", len(nids)), zap.Error(err))
 		return nil, fmt.Errorf("按 NID 批量查询文档失败: %w", err)
 	}
 	var env struct {
@@ -684,9 +728,15 @@ func (c *ICSLiteClient) FetchDocInfosByNIDs(ctx context.Context, nids []string) 
 		Data    []ICSLiteDocNode `json:"data"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
+		logger.Warn("解析按 NID 文档响应 JSON 失败",
+			zap.Int("nidCount", len(nids)),
+			zap.Int("bodyBytes", len(body)),
+			zap.Error(err),
+		)
 		return nil, fmt.Errorf("解析按 NID 文档响应失败: %w", err)
 	}
 	if err := checkICSLiteEnvelopeCode(env.Code, env.Msg, env.Message); err != nil {
+		logger.Warn("按 NID 批量查询文档返回业务错误", zap.Int("nidCount", len(nids)), zap.Error(err))
 		return nil, err
 	}
 	if env.Data == nil {
@@ -724,16 +774,32 @@ func (c *ICSLiteClient) CheckDocsOffline(ctx context.Context, items []OfflineChe
 			Data    []OfflineCheckResult `json:"data"`
 		}
 		if err := json.Unmarshal(body, &env); err != nil {
+			logger.Warn("批次检测文档下线状态响应解析失败",
+				zap.Int("batchStart", start),
+				zap.Int("batchEnd", end),
+				zap.Int("bodyBytes", len(body)),
+				zap.Error(err),
+			)
 			batchErrs = append(batchErrs, fmt.Sprintf("batch[%d:%d]: 解析响应失败: %v", start, end, err))
 			continue
 		}
 		if err := checkICSLiteEnvelopeCode(env.Code, env.Msg, env.Message); err != nil {
+			logger.Warn("批次检测文档下线状态返回业务错误",
+				zap.Int("batchStart", start),
+				zap.Int("batchEnd", end),
+				zap.Error(err),
+			)
 			batchErrs = append(batchErrs, fmt.Sprintf("batch[%d:%d]: %v", start, end, err))
 			continue
 		}
 		results = append(results, env.Data...)
 	}
 	if len(batchErrs) > 0 {
+		totalBatches := (len(items) + icsLiteOfflineBatchSize - 1) / icsLiteOfflineBatchSize
+		logger.Warn("检测文档下线状态存在失败批次",
+			zap.Int("totalBatches", totalBatches),
+			zap.Int("failedBatches", len(batchErrs)),
+		)
 		return results, fmt.Errorf("检测文档下线状态部分或全部失败: %s", strings.Join(batchErrs, "; "))
 	}
 	return results, nil
@@ -768,8 +834,15 @@ func ConvertLibInfoToDoc(info ICSLiteLibInfo, domainType string) store.Document 
 	}
 	var sizeBytes int64
 	if clean := strings.ReplaceAll(strings.TrimSpace(string(info.PackageSize)), ",", ""); clean != "" {
-		if v, err := strconv.ParseInt(clean, 10, 64); err == nil && v > 0 {
+		v, err := strconv.ParseInt(clean, 10, 64)
+		if err == nil && v > 0 {
 			sizeBytes = v
+		} else if err != nil {
+			logger.Debug("ICSLite 文档包大小解析失败，按 0 处理",
+				zap.String("nid", nid),
+				zap.String("packageSize", clean),
+				zap.Error(err),
+			)
 		}
 	}
 	pubDate := ExtractPublishDate(info.IssueDate, "")
@@ -1054,10 +1127,21 @@ func (c *ICSLiteClient) SaveLibInfosForProduct(items []ICSLiteLibInfo, prod stor
 	if c.repo != nil {
 		if len(versions) > 0 {
 			if err := c.repo.UpsertVersions(versions); err != nil {
-				logger.Warn("ICSLite 写入版本记录失败", zap.String("product", prod.Name), zap.Error(err))
+				logger.Warn("ICSLite 写入版本记录失败",
+					zap.String("product", prod.Name),
+					zap.String("productId", prod.ID),
+					zap.Int("versionCount", len(versions)),
+					zap.Error(err),
+				)
 			}
 		}
 		if err := c.repo.UpsertDocuments(docs); err != nil {
+			logger.Error("ICSLite 文档记录入库失败",
+				zap.String("product", prod.Name),
+				zap.String("productId", prod.ID),
+				zap.Int("docCount", len(docs)),
+				zap.Error(err),
+			)
 			return nil, err
 		}
 	}
@@ -1066,9 +1150,15 @@ func (c *ICSLiteClient) SaveLibInfosForProduct(items []ICSLiteLibInfo, prod stor
 
 // FetchDocInfosForProduct 面向爬虫中心的新引擎入口：自动解析候选产品名、拉取文档包并按产品维度入库
 func (c *ICSLiteClient) FetchDocInfosForProduct(ctx context.Context, prod store.Product, lineName, catName string) ([]store.Document, []string, error) {
-	allNames, _ := c.FetchProdNames(ctx)
+	allNames, namesErr := c.FetchProdNames(ctx)
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
+	}
+	if namesErr != nil {
+		logger.Debug("获取 ICSLite 全量产品名失败，候选产品名解析退化为原始名称",
+			zap.String("product", prod.Name),
+			zap.Error(namesErr),
+		)
 	}
 	candidates := ResolveICSLiteCandidates(prod.Name, allNames)
 	logger.Debug("解析 ICSLite 候选产品名",
@@ -1101,6 +1191,13 @@ func (c *ICSLiteClient) FetchDocInfosForProduct(ctx context.Context, prod store.
 			}
 		}
 	}
+	logger.Debug("ICSLite 候选产品名检索结束",
+		zap.String("product", prod.Name),
+		zap.Int("candidateCount", len(candidates)),
+		zap.Strings("matchedNames", matched),
+		zap.Int("mergedLibCount", len(merged)),
+		zap.Error(lastErr),
+	)
 
 	if len(merged) == 0 {
 		return nil, candidates, lastErr

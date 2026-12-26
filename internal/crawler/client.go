@@ -68,11 +68,15 @@ func NewHttpClient() *HttpClient {
 // SetProxyFunc 注入动态代理函数（热更新即时生效）
 func (c *HttpClient) SetProxyFunc(fn func(*http.Request) (*url.URL, error)) {
 	if c.client == nil {
+		logger.Warn("设置 HTTP 代理失败：HTTP 客户端尚未初始化")
 		return
 	}
 	if tr, ok := c.client.Transport.(*http.Transport); ok && tr != nil {
 		tr.Proxy = fn
+		logger.Debug("已更新 HTTP 客户端动态代理函数", zap.Bool("proxyEnabled", fn != nil))
+		return
 	}
+	logger.Warn("设置 HTTP 代理失败：底层 Transport 不是 *http.Transport，动态代理配置未生效")
 }
 
 // GetLimiter 获取自适应限流协调器
@@ -157,10 +161,22 @@ func (c *HttpClient) DoRequest(ctx context.Context, method, urlStr string, body 
 // DoRequestWithHeaders 支持自定义附加请求头（如 ICSLite UA、Content-Type），自动注入 AuthProvider SSO Cookie 与 ssouuid
 func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr string, body []byte, referer string, extraHeaders map[string]string) ([]byte, error) {
 	cfg := config.GetConfig()
+	logCanceled := func(stage string, attempt int) {
+		if ctx == nil {
+			return
+		}
+		logger.Debug("HTTP 请求因上下文取消而中止",
+			zap.String("url", urlStr),
+			zap.String("stage", stage),
+			zap.Int("attempt", attempt),
+			zap.Error(ctx.Err()),
+		)
+	}
 	if cfg.RequestDelayMs > 0 {
 		if ctx != nil {
 			select {
 			case <-ctx.Done():
+				logCanceled("requestDelay", 0)
 				return nil, ctx.Err()
 			case <-time.After(time.Duration(cfg.RequestDelayMs) * time.Millisecond):
 			}
@@ -176,6 +192,7 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 	// 若存在限流退避冷却期，全局协程在此异步等待，并自带随机微抖动避免瞬时风暴
 	if c.limiter != nil {
 		if err := c.limiter.WaitCooldown(ctx); err != nil {
+			logCanceled("cooldownWait", 0)
 			return nil, err
 		}
 	}
@@ -220,12 +237,14 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
+			logCanceled("beforeAttempt", attempt)
 			return nil, ctx.Err()
 		}
 
 		// 若在重试前遇到其他协程触发的冷却期，等待冷却
 		if attempt > 1 && c.limiter != nil {
 			if err := c.limiter.WaitCooldown(ctx); err != nil {
+				logCanceled("retryCooldownWait", attempt)
 				return nil, err
 			}
 		}
@@ -301,6 +320,7 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 
 		if err != nil {
 			if ctx.Err() != nil {
+				logCanceled("httpDo", attempt)
 				return nil, ctx.Err()
 			}
 			lastErr = err
@@ -313,6 +333,7 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 			}
 			if attempt >= maxAttempts {
 				logger.Warn("HTTP 请求连接失败，已达最大重试次数",
+					zap.String("method", method),
 					zap.String("url", urlStr),
 					zap.Int("attempt", attempt),
 					zap.Int("maxAttempts", maxAttempts),
@@ -322,6 +343,7 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 				break
 			}
 			logger.Warn("HTTP 请求连接失败，执行随机退避重试...",
+				zap.String("method", method),
 				zap.String("url", urlStr),
 				zap.Int("attempt", attempt),
 				zap.Int("maxAttempts", maxAttempts),
@@ -331,6 +353,7 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 			)
 			select {
 			case <-ctx.Done():
+				logCanceled("retryBackoff", attempt)
 				return nil, ctx.Err()
 			case <-time.After(backoff):
 			}
@@ -341,9 +364,11 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
-			logger.Warn("读取 HTTP 响应体失败，重试中...",
+			logger.Warn("读取 HTTP 响应体失败",
 				zap.String("url", urlStr),
+				zap.Int("status", resp.StatusCode),
 				zap.Int("attempt", attempt),
+				zap.Int("maxAttempts", maxAttempts),
 				zap.Error(err),
 			)
 			continue
@@ -410,6 +435,7 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 		lastErr = fmt.Errorf("HTTP 状态码错误: %d, 返回内容: %s", resp.StatusCode, truncate(respBodyStr, 100))
 		if attempt >= maxAttempts {
 			logger.Warn("HTTP 响应状态码异常，已达最大重试次数",
+				zap.String("method", method),
 				zap.String("url", urlStr),
 				zap.Int("status", resp.StatusCode),
 				zap.Int("attempt", attempt),
@@ -422,6 +448,7 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 		}
 
 		logger.Warn("HTTP 响应状态码异常，执行随机退避重试",
+			zap.String("method", method),
 			zap.String("url", urlStr),
 			zap.Int("status", resp.StatusCode),
 			zap.Int("attempt", attempt),
@@ -434,12 +461,13 @@ func (c *HttpClient) DoRequestWithHeaders(ctx context.Context, method, urlStr st
 
 		select {
 		case <-ctx.Done():
+			logCanceled("statusRetryBackoff", attempt)
 			return nil, ctx.Err()
 		case <-time.After(backoff):
 		}
 	}
 
-	logger.Error(fmt.Sprintf("HTTP 请求重试 %d 次后仍失败", maxAttempts), zap.String("url", urlStr), zap.Error(lastErr))
+	logger.Error(fmt.Sprintf("HTTP 请求重试 %d 次后仍失败", maxAttempts), zap.String("method", method), zap.String("url", urlStr), zap.Error(lastErr))
 	return nil, lastErr
 }
 

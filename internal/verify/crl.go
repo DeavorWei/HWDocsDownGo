@@ -70,6 +70,8 @@ func NewCRLManager(cacheDir string) *CRLManager {
 	var issuers []*x509.Certificate
 	if root := parseDefaultHuaweiRootCert(); root != nil {
 		issuers = append(issuers, root)
+	} else {
+		logger.Warn("解析内置华为完整性根证书失败，CRL 签发者信任链不可用")
 	}
 	m := &CRLManager{
 		cachePath:       filepath.Join(cacheDir, "huawei.crl"),
@@ -79,14 +81,28 @@ func NewCRLManager(cacheDir string) *CRLManager {
 	}
 	if err := m.loadFromDisk(); err != nil {
 		// 磁盘缓存不存在或解析失败时，回退至打包内置的华为官方 libsign_crls.crl
+		if os.IsNotExist(err) {
+			logger.Debug("未找到磁盘 CRL 缓存，回退使用内置 CRL", zap.String("cachePath", m.cachePath))
+		} else {
+			logger.Warn("加载磁盘 CRL 缓存失败，回退使用内置 CRL",
+				zap.String("cachePath", m.cachePath),
+				zap.Error(err),
+			)
+		}
 		if len(embeddedHuaweiCRL) > 0 {
 			if eErr := m.LoadCRLBytes(embeddedHuaweiCRL); eErr == nil {
 				m.mu.Lock()
 				m.loadedFrom = "embedded"
 				m.mu.Unlock()
+				logger.Info("已加载内置华为默认 CRL",
+					zap.Int("revokedCount", m.Count()),
+					zap.Time("nextUpdate", m.NextUpdate()),
+				)
 			} else {
 				logger.Warn("加载内置华为默认 CRL 失败", zap.Error(eErr))
 			}
+		} else {
+			logger.Warn("未找到磁盘 CRL 缓存且内置 CRL 为空，CRL 吊销检查可能不生效", zap.String("cachePath", m.cachePath))
 		}
 	}
 	return m
@@ -130,6 +146,11 @@ func (m *CRLManager) loadFromDisk() error {
 	m.mu.Lock()
 	m.loadedFrom = "disk"
 	m.mu.Unlock()
+	logger.Info("已从磁盘缓存加载华为 CRL",
+		zap.String("cachePath", m.cachePath),
+		zap.Int("revokedCount", m.Count()),
+		zap.Time("nextUpdate", m.NextUpdate()),
+	)
 	return nil
 }
 
@@ -177,7 +198,10 @@ func parseSingleCRL(der []byte) (*parsedCRL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("解析 CRL 失败: %w", err)
 	}
-	rawIssuer, _ := asn1.Marshal(certList.TBSCertList.Issuer)
+	rawIssuer, rawErr := asn1.Marshal(certList.TBSCertList.Issuer)
+	if rawErr != nil {
+		logger.Debug("序列化 CRL 签发者名称失败，将按名称匹配签发者", zap.Error(rawErr))
+	}
 	var issuerName pkix.Name
 	issuerName.FillFromRDNSequence(&certList.TBSCertList.Issuer)
 	entries := make([]revokedEntry, 0, len(certList.TBSCertList.RevokedCertificates))
@@ -246,6 +270,13 @@ func extractCRLAndCertsFromZip(raw []byte) ([]*parsedCRL, []*x509.Certificate, b
 			certs = append(certs, subCerts...)
 		} else if cert, cErr := x509.ParseCertificate(entryBytes); cErr == nil {
 			certs = append(certs, cert)
+		} else {
+			logger.Debug("CRL ZIP 内文件无法解析为 CRL 或证书，已跳过",
+				zap.String("entry", f.Name),
+				zap.Int("entryBytes", len(entryBytes)),
+				zap.String("parseCrlError", pErr.Error()),
+				zap.String("parseCertError", cErr.Error()),
+			)
 		}
 	}
 	if len(lists) == 0 {
@@ -280,6 +311,11 @@ func parseCRLAndCertBundle(raw []byte) ([]*parsedCRL, []*x509.Certificate, error
 			}
 			if list, err := parseSingleCRL(blk.Bytes); err == nil {
 				lists = append(lists, list)
+			} else {
+				logger.Debug("CRL PEM 块无法解析为证书或 CRL，已跳过",
+					zap.Int("blockBytes", len(blk.Bytes)),
+					zap.Error(err),
+				)
 			}
 		}
 		if len(lists) == 0 {
@@ -438,6 +474,7 @@ func (m *CRLManager) Update(ctx context.Context) (int, error) {
 	rootCAs := m.rootCAs
 	m.mu.RUnlock()
 
+	start := time.Now()
 	client := customClient
 	if client == nil {
 		client = &http.Client{
@@ -453,30 +490,74 @@ func (m *CRLManager) Update(ctx context.Context) (int, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, crlURL, nil)
 	if err != nil {
+		logger.Warn("构造 CRL 下载请求失败", zap.String("url", crlURL), zap.Error(err))
 		return 0, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		logger.Warn("下载 CRL 失败",
+			zap.String("url", crlURL),
+			zap.Duration("elapsed", time.Since(start)),
+			zap.Error(err),
+		)
 		return 0, fmt.Errorf("下载 CRL 失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		logger.Warn("下载 CRL 返回非 200 状态码",
+			zap.String("url", crlURL),
+			zap.Int("status", resp.StatusCode),
+			zap.Duration("elapsed", time.Since(start)),
+		)
 		return 0, fmt.Errorf("下载 CRL HTTP 错误: %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
 	if err != nil {
+		logger.Warn("读取 CRL 响应体失败",
+			zap.String("url", crlURL),
+			zap.Int("partialBytes", len(data)),
+			zap.Duration("elapsed", time.Since(start)),
+			zap.Error(err),
+		)
 		return 0, err
 	}
 	if err := m.LoadCRLBytes(data); err != nil {
+		logger.Warn("解析或验签下载的 CRL 失败",
+			zap.String("url", crlURL),
+			zap.Int("bytes", len(data)),
+			zap.Duration("elapsed", time.Since(start)),
+			zap.Error(err),
+		)
 		return 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(m.cachePath), 0755); err == nil {
-		_ = os.WriteFile(m.cachePath, data, 0644)
+	cacheWritten := false
+	cacheDir := filepath.Dir(m.cachePath)
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		logger.Error("创建 CRL 缓存目录失败，新 CRL 将无法持久化",
+			zap.String("dir", cacheDir),
+			zap.Error(err),
+		)
+	} else if err := os.WriteFile(m.cachePath, data, 0644); err != nil {
+		logger.Error("写入 CRL 磁盘缓存失败，新 CRL 将无法持久化",
+			zap.String("cachePath", m.cachePath),
+			zap.Error(err),
+		)
+	} else {
+		cacheWritten = true
 	}
 	m.mu.Lock()
 	m.loadedFrom = "network"
 	m.mu.Unlock()
-	return m.Count(), nil
+	revokedCount := m.Count()
+	logger.Info("CRL 更新完成",
+		zap.String("url", crlURL),
+		zap.Int("revokedCount", revokedCount),
+		zap.Int("bytes", len(data)),
+		zap.Bool("cacheWritten", cacheWritten),
+		zap.Duration("elapsed", time.Since(start)),
+		zap.Time("nextUpdate", m.NextUpdate()),
+	)
+	return revokedCount, nil
 }
 
 // IsRevokedAt 按证书签发者 + 序列号 + 验证时间点核验是否已吊销（默认作为叶子签名证书校验）

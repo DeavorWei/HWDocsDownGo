@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -179,16 +180,29 @@ func captureLoginPayloadWithBrowser(ctx context.Context, browserPath, loginURL s
 	}
 	args = append(args, extraArgs...)
 
+	start := time.Now()
+	logger.Debug("启动内嵌登录浏览器进程",
+		zap.String("browserPath", browserPath),
+		zap.Int("extraArgs", len(extraArgs)),
+	)
 	cmd := exec.Command(browserPath, args...)
 	if err := cmd.Start(); err != nil {
+		logger.Error("启动内嵌登录浏览器进程失败", zap.String("browserPath", browserPath), zap.Error(err))
 		_ = os.RemoveAll(profileDir)
 		return "", fmt.Errorf("启动登录窗口失败: %w", err)
 	}
 	procDone := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(procDone)
-	}()
+	var browserClosing atomic.Bool
+	logger.SafeGo(fmt.Sprintf("login-browser-wait-%d", cmd.Process.Pid), func() {
+		defer close(procDone)
+		waitErr := cmd.Wait()
+		if waitErr != nil && !browserClosing.Load() {
+			logger.Warn("内嵌登录浏览器进程异常退出",
+				zap.String("browserPath", browserPath),
+				zap.Error(waitErr),
+			)
+		}
+	})
 
 	var cdp *cdpClient
 	closed := false
@@ -197,6 +211,7 @@ func captureLoginPayloadWithBrowser(ctx context.Context, browserPath, loginURL s
 			return
 		}
 		closed = true
+		browserClosing.Store(true)
 		if cdp != nil {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 			_, _ = cdp.call(closeCtx, "Browser.close", nil)
@@ -210,6 +225,7 @@ func captureLoginPayloadWithBrowser(ctx context.Context, browserPath, loginURL s
 			select {
 			case <-procDone:
 			case <-time.After(2 * time.Second):
+				logger.Warn("登录浏览器进程在强制结束后仍未退出", zap.Int("pid", cmd.Process.Pid))
 			}
 		}
 	}
@@ -244,7 +260,9 @@ func captureLoginPayloadWithBrowser(ctx context.Context, browserPath, loginURL s
 		}
 		select {
 		case bindingCh <- evt.Payload:
+			logger.Debug("收到内嵌登录窗口 intoProgram 回调", zap.Int("payloadBytes", len(evt.Payload)))
 		default:
+			logger.Warn("内嵌登录窗口回调通道已满，丢弃一条 intoProgram 回调", zap.Int("payloadBytes", len(evt.Payload)))
 		}
 	})
 	if err != nil {
@@ -303,7 +321,10 @@ func captureLoginPayloadWithBrowser(ctx context.Context, browserPath, loginURL s
 	if json.Unmarshal(navRes, &nav) == nil && nav.ErrorText != "" {
 		return "", fmt.Errorf("打开登录页失败: %s", nav.ErrorText)
 	}
-	logger.Info("内嵌华为账号登录窗口已打开，等待 intoProgram 回调")
+	logger.Info("内嵌华为账号登录窗口已打开，等待 intoProgram 回调",
+		zap.Int("port", port),
+		zap.Duration("startupElapsed", time.Since(start)),
+	)
 
 	for {
 		select {
@@ -341,14 +362,23 @@ func waitForDevToolsPort(ctx context.Context, profileDir string, procDone <-chan
 	defer timer.Stop()
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+	lastState := ""
 	for {
 		if data, err := os.ReadFile(portFile); err == nil {
 			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 			if len(lines) > 0 {
 				if port, pErr := strconv.Atoi(strings.TrimSpace(lines[0])); pErr == nil && port > 0 && port <= 65535 {
 					return port, nil
+				} else if pErr != nil {
+					lastState = "DevToolsActivePort 端口解析失败: " + pErr.Error()
+				} else {
+					lastState = "DevToolsActivePort 端口值无效: " + strings.TrimSpace(lines[0])
 				}
+			} else {
+				lastState = "DevToolsActivePort 文件为空"
 			}
+		} else {
+			lastState = "读取 DevToolsActivePort 失败: " + err.Error()
 		}
 		select {
 		case <-ctx.Done():
@@ -356,6 +386,10 @@ func waitForDevToolsPort(ctx context.Context, profileDir string, procDone <-chan
 		case <-procDone:
 			return 0, errors.New("登录窗口启动失败：浏览器提前退出")
 		case <-timer.C:
+			logger.Warn("等待登录浏览器调试端口超时",
+				zap.Duration("timeout", timeout),
+				zap.String("lastState", lastState),
+			)
 			return 0, errors.New("启动登录窗口超时")
 		case <-ticker.C:
 		}
@@ -366,6 +400,7 @@ func waitForPageTargetWS(ctx context.Context, port int, procDone <-chan struct{}
 	client := &http.Client{Timeout: 2 * time.Second}
 	listURL := fmt.Sprintf("http://127.0.0.1:%d/json/list", port)
 	deadline := time.Now().Add(timeout)
+	lastErr := ""
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
 		if err == nil {
@@ -383,10 +418,22 @@ func waitForPageTargetWS(ctx context.Context, port int, procDone <-chan struct{}
 							return rewriteDevToolsWS(t.WebSocketDebuggerURL, port), nil
 						}
 					}
+					lastErr = "调试目标列表中未找到 page 类型目标"
+				} else {
+					lastErr = "解析 /json/list 响应失败: " + decErr.Error()
 				}
+			} else {
+				lastErr = "请求 /json/list 失败: " + doErr.Error()
 			}
+		} else {
+			lastErr = err.Error()
 		}
 		if time.Now().After(deadline) {
+			logger.Warn("等待登录浏览器页面调试目标超时",
+				zap.Int("port", port),
+				zap.Duration("timeout", timeout),
+				zap.String("lastError", lastErr),
+			)
 			return "", errors.New("连接登录窗口超时")
 		}
 		select {
@@ -422,13 +469,16 @@ func killLoginBrowserProcess(cmd *exec.Cmd) {
 }
 
 func removeLoginProfileDir(dir string) {
+	var lastErr error
 	for i := 0; i < 10; i++ {
 		if err := os.RemoveAll(dir); err == nil {
 			return
+		} else {
+			lastErr = err
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	logger.Debug("清理登录窗口临时目录失败", zap.String("dir", dir))
+	logger.Warn("清理登录窗口临时目录失败", zap.String("dir", dir), zap.Error(lastErr))
 }
 
 type cdpCallResult struct {
@@ -461,7 +511,7 @@ func dialCDP(ctx context.Context, wsURL string, onEvent func(method string, para
 		doneCh:  make(chan struct{}),
 		onEvent: onEvent,
 	}
-	go c.readLoop()
+	logger.SafeGo("login-cdp-read-loop", c.readLoop)
 	return c, nil
 }
 
@@ -474,6 +524,11 @@ func (c *cdpClient) readLoop() {
 	for {
 		_, data, err := c.conn.ReadMessage()
 		if err != nil {
+			select {
+			case <-c.doneCh:
+			default:
+				logger.Warn("登录窗口 CDP 连接读取失败", zap.Error(err))
+			}
 			return
 		}
 		var msg struct {

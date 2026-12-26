@@ -165,6 +165,32 @@ func IsAllowedDownloadURL(rawURL string) bool {
 	return allowedDownloadHosts[host]
 }
 
+// redactURLForLog 返回可安全写入日志的 URL：移除 userinfo、查询串与片段，
+// 避免文档下载签名参数或凭据落盘；无法解析时返回安全占位。
+func redactURLForLog(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+// clipForLog 截断由外部输入决定长度的日志字段，避免超长报文淹没日志。
+func clipForLog(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "...(truncated)"
+}
+
 // isAbsoluteOfferingDir 判断 offeringDir 是否为绝对路径或带盘符路径（跨平台检测）。
 func isAbsoluteOfferingDir(s string) bool {
 	if filepath.IsAbs(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {

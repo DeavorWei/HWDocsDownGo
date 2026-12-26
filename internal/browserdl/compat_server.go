@@ -48,10 +48,12 @@ func (s *CompatServer) Start() error {
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
+		logger.Debug("ICSLite 兼容服务已在运行，跳过重复启动", zap.String("addr", s.addr))
 		return nil
 	}
 	if s.handler == nil {
 		s.mu.Unlock()
+		logger.Error("无法启动 ICSLite 兼容服务：处理器未初始化", zap.String("addr", s.addr))
 		return fmt.Errorf("兼容服务处理器未初始化")
 	}
 	mux := http.NewServeMux()
@@ -59,6 +61,10 @@ func (s *CompatServer) Start() error {
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		s.mu.Unlock()
+		logger.Error("启动 ICSLite 兼容服务失败：端口监听失败（可能已被占用）",
+			zap.String("addr", s.addr),
+			zap.Error(err),
+		)
 		return err
 	}
 	srv := &http.Server{Handler: mux}
@@ -71,7 +77,7 @@ func (s *CompatServer) Start() error {
 	logger.SafeGo("icslite-compat-ws-server", func() {
 		logger.Info("ICSLite 浏览器下载接管兼容服务已启动", zap.String("addr", "ws://"+bound+CompatWSPath))
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			logger.Warn("ICSLite 兼容服务异常退出", zap.Error(err))
+			logger.Error("ICSLite 兼容服务异常退出", zap.String("addr", "ws://"+bound+CompatWSPath), zap.Error(err))
 		}
 		s.mu.Lock()
 		// 仅清理本次启动对应的服务实例，避免 Stop 后立即 Start 时
@@ -91,6 +97,10 @@ func (s *CompatServer) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.srv
 	h := s.handler
+	addr := s.bound
+	if addr == "" {
+		addr = s.addr
+	}
 	s.srv = nil
 	s.running = false
 	s.bound = ""
@@ -99,6 +109,7 @@ func (s *CompatServer) Stop(ctx context.Context) error {
 		h.CloseAll()
 	}
 	if srv == nil {
+		logger.Debug("ICSLite 兼容服务未运行，无需停止", zap.String("addr", addr))
 		return nil
 	}
 	if ctx == nil {
@@ -106,7 +117,15 @@ func (s *CompatServer) Stop(ctx context.Context) error {
 		ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 	}
-	return srv.Shutdown(ctx)
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Warn("停止 ICSLite 兼容服务未能在上下文期限内完成",
+			zap.String("addr", addr),
+			zap.Error(err),
+		)
+		return err
+	}
+	logger.Info("ICSLite 浏览器下载接管兼容服务已停止", zap.String("addr", addr))
+	return nil
 }
 
 func (s *CompatServer) IsRunning() bool {

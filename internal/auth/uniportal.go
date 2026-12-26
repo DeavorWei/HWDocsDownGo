@@ -200,6 +200,8 @@ func GetDeviceID() string {
 			}
 			return joined
 		}
+	} else {
+		logger.Debug("枚举本机网络接口失败，设备标识回退为主机名派生值", zap.Error(err))
 	}
 	host, _ := os.Hostname()
 	sum := sha256.Sum256([]byte("hwdocsdown-device|" + host))
@@ -254,6 +256,7 @@ func (a *UniportalAuth) BuildLoginURL(lang string) string {
 func (a *UniportalAuth) NewLoginNonce() (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
+		logger.Error("生成 Uniportal 登录 Nonce 随机数失败", zap.Error(err))
 		return "", err
 	}
 	nonce := hex.EncodeToString(buf)
@@ -273,6 +276,7 @@ func (a *UniportalAuth) NewLoginNonce() (string, error) {
 func (a *UniportalAuth) VerifyAndConsumeNonce(nonce string) bool {
 	nonce = strings.TrimSpace(nonce)
 	if nonce == "" {
+		logger.Warn("Uniportal 登录 Nonce 校验失败: 缺少 nonce")
 		return false
 	}
 	a.mu.Lock()
@@ -311,7 +315,8 @@ func (a *UniportalAuth) SetLoginError(msg string) {
 func (a *UniportalAuth) CancelInteractiveLogin() {
 	a.mu.Lock()
 	cancel := a.loginCancel
-	if a.loginPending {
+	wasPending := a.loginPending
+	if wasPending {
 		a.loginAttempt++
 		a.loginPending = false
 		a.loginCancel = nil
@@ -320,6 +325,9 @@ func (a *UniportalAuth) CancelInteractiveLogin() {
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if wasPending {
+		logger.Info("已取消进行中的内嵌华为账号登录窗口")
 	}
 }
 
@@ -338,6 +346,7 @@ func (a *UniportalAuth) StartInteractiveLogin(loginURL, nonce string) error {
 	}
 	browserPath, err := findBrowser()
 	if err != nil {
+		logger.Warn("未找到可用于内嵌登录的 Edge/Chrome 浏览器", zap.Error(err))
 		return err
 	}
 	capture := a.loginCapture
@@ -358,7 +367,14 @@ func (a *UniportalAuth) StartInteractiveLogin(loginURL, nonce string) error {
 	a.loginCancel = cancel
 	a.mu.Unlock()
 
-	go a.runInteractiveLogin(ctx, attempt, browserPath, loginURL, nonce, capture)
+	logger.Debug("启动内嵌华为账号登录后台流程",
+		zap.Uint64("attempt", attempt),
+		zap.String("browserPath", browserPath),
+		zap.Duration("timeout", nonceTTL),
+	)
+	logger.SafeGo(fmt.Sprintf("uniportal-interactive-login-%d", attempt), func() {
+		a.runInteractiveLogin(ctx, attempt, browserPath, loginURL, nonce, capture)
+	})
 	return nil
 }
 
@@ -386,15 +402,22 @@ func (a *UniportalAuth) runInteractiveLogin(
 			return
 		}
 		if loginErr != nil {
-			logger.Warn("华为账号窗口登录未完成", zap.String("error", loginErr.Error()))
+			logger.Warn("华为账号窗口登录未完成", zap.Uint64("attempt", attempt), zap.String("error", loginErr.Error()))
 		} else {
-			logger.Info("华为账号窗口登录流程完成")
+			logger.Info("华为账号窗口登录流程完成", zap.Uint64("attempt", attempt))
+		}
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			loginErr = fmt.Errorf("登录流程发生异常: %v", r)
+			panic(r)
 		}
 	}()
 
 	payload, err := capture(ctx, browserPath, loginURL)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
+			logger.Debug("内嵌登录窗口流程已取消", zap.Uint64("attempt", attempt))
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -404,6 +427,10 @@ func (a *UniportalAuth) runInteractiveLogin(
 		loginErr = err
 		return
 	}
+	logger.Debug("收到内嵌登录窗口回调载荷，开始校验登录 Nonce",
+		zap.Uint64("attempt", attempt),
+		zap.Int("payloadBytes", len(payload)),
+	)
 	if !a.VerifyAndConsumeNonce(nonce) {
 		if a.GetStatus().LoggedIn {
 			return
@@ -423,6 +450,12 @@ func (a *UniportalAuth) loadFromRepo() {
 	if enc := a.repo.GetSetting(settingMToken, ""); enc != "" {
 		if dec, err := DecryptSecret(enc); err == nil {
 			a.mtoken = dec
+		} else {
+			logger.Warn("恢复本地 Uniportal mtoken 失败（解密失败），将视为未登录",
+				zap.String("setting", settingMToken),
+				zap.Int("ciphertextBytes", len(enc)),
+				zap.Error(err),
+			)
 		}
 	}
 	if a.mtoken != "" {
@@ -434,35 +467,75 @@ func (a *UniportalAuth) loadFromRepo() {
 	if s := a.repo.GetSetting(settingMTokenExp, ""); s != "" {
 		if unix, err := strconv.ParseInt(s, 10, 64); err == nil {
 			a.mtokenExp = time.Unix(unix, 0)
+		} else {
+			logger.Warn("解析本地 Uniportal mtoken 过期时间失败，将忽略该过期时间",
+				zap.String("setting", settingMTokenExp),
+				zap.Error(err),
+			)
 		}
 	}
 	if enc := a.repo.GetSetting(settingSSOUUID, ""); enc != "" {
 		if dec, err := DecryptSecret(enc); err == nil {
 			a.ssoUUID = dec
+		} else {
+			logger.Warn("恢复本地 Uniportal SSO UUID 失败（解密失败），将视为未登录",
+				zap.String("setting", settingSSOUUID),
+				zap.Int("ciphertextBytes", len(enc)),
+				zap.Error(err),
+			)
 		}
 	}
 	if enc := a.repo.GetSetting(settingSSOCookie, ""); enc != "" {
 		if dec, err := DecryptSecret(enc); err == nil {
 			a.ssoCookie = dec
+		} else {
+			logger.Warn("恢复本地 Uniportal SSO Cookie 失败（解密失败），将视为未登录",
+				zap.String("setting", settingSSOCookie),
+				zap.Int("ciphertextBytes", len(enc)),
+				zap.Error(err),
+			)
 		}
 	}
 	if s := a.repo.GetSetting(settingTokenExp, ""); s != "" {
 		if unix, err := strconv.ParseInt(s, 10, 64); err == nil {
 			a.tokenExp = time.Unix(unix, 0)
+		} else {
+			logger.Warn("解析本地 Uniportal 短期令牌过期时间失败，将忽略该过期时间",
+				zap.String("setting", settingTokenExp),
+				zap.Error(err),
+			)
 		}
 	}
 	if raw := a.repo.GetSetting(settingUserInfo, ""); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &a.userInfo)
+		if err := json.Unmarshal([]byte(raw), &a.userInfo); err != nil {
+			logger.Warn("解析本地 Uniportal 用户信息失败，将忽略该缓存",
+				zap.Int("bytes", len(raw)),
+				zap.Error(err),
+			)
+		}
 	}
+	logger.Debug("Uniportal 本地凭据恢复完成",
+		zap.Bool("hasMToken", a.mtoken != ""),
+		zap.Bool("hasSSOUUID", a.ssoUUID != ""),
+		zap.Bool("hasSSOCookie", a.ssoCookie != ""),
+		zap.Time("mtokenExp", a.mtokenExp),
+		zap.Time("tokenExp", a.tokenExp),
+		zap.String("deviceId", a.deviceID),
+	)
 }
 
 func (a *UniportalAuth) persistLocked() {
 	if a.repo == nil {
 		return
 	}
+	setSetting := func(k, v string) {
+		if err := a.repo.SetSetting(k, v); err != nil {
+			logger.Error("持久化 Uniportal 设置失败", zap.String("setting", k), zap.Error(err))
+		}
+	}
 	setEnc := func(k, v string) {
 		if v == "" {
-			a.repo.SetSetting(k, "")
+			setSetting(k, "")
 			return
 		}
 		enc, err := EncryptSecret(v)
@@ -470,24 +543,26 @@ func (a *UniportalAuth) persistLocked() {
 			logger.Error("Uniportal 凭据加密失败，保留原有持久化值", zap.String("setting", k), zap.Error(err))
 			return
 		}
-		a.repo.SetSetting(k, enc)
+		setSetting(k, enc)
 	}
 	setEnc(settingMToken, a.mtoken)
 	setEnc(settingSSOUUID, a.ssoUUID)
 	setEnc(settingSSOCookie, a.ssoCookie)
-	a.repo.SetSetting(settingDeviceID, a.deviceID)
+	setSetting(settingDeviceID, a.deviceID)
 	if !a.mtokenExp.IsZero() {
-		a.repo.SetSetting(settingMTokenExp, strconv.FormatInt(a.mtokenExp.Unix(), 10))
+		setSetting(settingMTokenExp, strconv.FormatInt(a.mtokenExp.Unix(), 10))
 	} else {
-		a.repo.SetSetting(settingMTokenExp, "")
+		setSetting(settingMTokenExp, "")
 	}
 	if !a.tokenExp.IsZero() {
-		a.repo.SetSetting(settingTokenExp, strconv.FormatInt(a.tokenExp.Unix(), 10))
+		setSetting(settingTokenExp, strconv.FormatInt(a.tokenExp.Unix(), 10))
 	} else {
-		a.repo.SetSetting(settingTokenExp, "")
+		setSetting(settingTokenExp, "")
 	}
 	if b, err := json.Marshal(a.userInfo); err == nil {
-		a.repo.SetSetting(settingUserInfo, string(b))
+		setSetting(settingUserInfo, string(b))
+	} else {
+		logger.Warn("序列化 Uniportal 用户信息失败，未更新持久化值", zap.Error(err))
 	}
 }
 
@@ -511,6 +586,10 @@ func (a *UniportalAuth) GetSSOUUID() string {
 	a.mu.RUnlock()
 
 	if (uuid == "" || expired) && mtoken != "" && (mtokenExp.IsZero() || time.Now().Before(mtokenExp)) {
+		logger.Debug("Uniportal SSO UUID 缺失或短期令牌已过期，触发按需续期",
+			zap.Bool("missingUuid", uuid == ""),
+			zap.Bool("tokenExpired", expired),
+		)
 		a.refreshOnDemand()
 		a.mu.RLock()
 		uuid = a.ssoUUID
@@ -533,6 +612,10 @@ func (a *UniportalAuth) GetSSOCookie() string {
 	a.mu.RUnlock()
 
 	if (cookie == "" || expired) && mtoken != "" && (mtokenExp.IsZero() || time.Now().Before(mtokenExp)) {
+		logger.Debug("Uniportal SSO Cookie 缺失或短期令牌已过期，触发按需续期",
+			zap.Bool("missingCookie", cookie == ""),
+			zap.Bool("tokenExpired", expired),
+		)
 		a.refreshOnDemand()
 		a.mu.RLock()
 		cookie = a.ssoCookie
@@ -663,6 +746,10 @@ func icsLiteUserAgent() string {
 func (a *UniportalAuth) ExchangeMToken(ctx context.Context, mtoken string) error {
 	resolved, err := ParseIntoProgramPayload(mtoken)
 	if err != nil {
+		logger.Warn("解析 Uniportal mtoken/登录回调载荷失败",
+			zap.Int("inputBytes", len(mtoken)),
+			zap.Error(err),
+		)
 		return err
 	}
 	if resolved == "" {
@@ -708,10 +795,16 @@ func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefr
 		"version":  ClientVersion,
 	})
 	if err != nil {
+		logger.Error("构造 Uniportal Token 请求体失败", zap.String("tokenUrl", tokenURL), zap.Error(err))
 		return fmt.Errorf("构造 Token 请求体失败: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, bytes.NewReader(payload))
 	if err != nil {
+		logger.Error("构造 Uniportal Token 请求失败",
+			zap.String("tokenUrl", tokenURL),
+			zap.Bool("isRefresh", isRefresh),
+			zap.Error(err),
+		)
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -726,20 +819,47 @@ func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefr
 	resp, err := client.Do(req)
 	latency := time.Since(start)
 	if err != nil {
-		logger.Error("请求 Uniportal Token 交换接口失败", zap.Duration("latency", latency), zap.Error(err))
+		logger.Error("请求 Uniportal Token 交换接口失败",
+			zap.String("tokenUrl", tokenURL),
+			zap.Bool("isRefresh", isRefresh),
+			zap.Duration("latency", latency),
+			zap.Error(err),
+		)
 		return fmt.Errorf("换取 SSO Token 请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
-		logger.Error("读取 Uniportal Token 响应体失败", zap.Int("status", resp.StatusCode), zap.Error(err))
+		logger.Error("读取 Uniportal Token 响应体失败",
+			zap.String("tokenUrl", tokenURL),
+			zap.Int("status", resp.StatusCode),
+			zap.Bool("isRefresh", isRefresh),
+			zap.Duration("latency", latency),
+			zap.Error(err),
+		)
 		return fmt.Errorf("读取 Token 响应失败: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		logger.Warn("Uniportal Token 交换接口返回非 2xx 响应",
+			zap.String("tokenUrl", tokenURL),
+			zap.Int("status", resp.StatusCode),
+			zap.Bool("isRefresh", isRefresh),
+			zap.Int("bodyBytes", len(body)),
+			zap.Duration("latency", latency),
+		)
 	}
 
 	var parsed tokenExchangeResp
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		logger.Error("解析 Uniportal Token JSON 失败", zap.Int("status", resp.StatusCode), zap.Duration("latency", latency), zap.Error(err))
+		logger.Error("解析 Uniportal Token JSON 失败",
+			zap.String("tokenUrl", tokenURL),
+			zap.Int("status", resp.StatusCode),
+			zap.Bool("isRefresh", isRefresh),
+			zap.Int("bodyBytes", len(body)),
+			zap.Duration("latency", latency),
+			zap.Error(err),
+		)
 		return fmt.Errorf("解析 Token 响应失败 (HTTP %d): %w", resp.StatusCode, err)
 	}
 
@@ -761,9 +881,11 @@ func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefr
 	}
 	if invalidCode != "" {
 		logger.Warn("Uniportal mtoken 已失效，清空本地凭据",
+			zap.Int("status", resp.StatusCode),
 			zap.String("code", codeStr),
 			zap.String("msg", msg),
 			zap.String("message", message),
+			zap.Bool("isRefresh", isRefresh),
 		)
 		a.clearCredentials()
 		return fmt.Errorf("登录态已失效 (%s)，请重新登录华为账号", invalidCode)
@@ -780,6 +902,7 @@ func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefr
 			zap.String("code", codeStr),
 			zap.String("msg", msg),
 			zap.String("message", message),
+			zap.Bool("isRefresh", isRefresh),
 		)
 		return fmt.Errorf("换取 Token 失败 (code=%s): %s", codeStr, errorText)
 	}
@@ -804,14 +927,21 @@ func (a *UniportalAuth) exchangeToken(ctx context.Context, mtoken string, isRefr
 	}
 	if len(cookieParts) == 0 {
 		logger.Warn("Uniportal Token 响应缺少 data.token.token 中的 SSO Cookie 字段，拒绝登录",
+			zap.Int("status", resp.StatusCode),
+			zap.String("code", codeStr),
 			zap.Bool("hasSSOUUID", parsed.Data.SSOUUID != ""),
+			zap.Bool("isRefresh", isRefresh),
 		)
 		return fmt.Errorf("Token 响应中未包含有效 SSO 凭据")
 	}
 
 	userInfo := parsed.Data.Token.UserInfo
 	if userInfo == nil {
-		logger.Warn("Uniportal Token 响应缺少 data.token.userinfo 对象，拒绝登录")
+		logger.Warn("Uniportal Token 响应缺少 data.token.userinfo 对象，拒绝登录",
+			zap.Int("status", resp.StatusCode),
+			zap.String("code", codeStr),
+			zap.Bool("isRefresh", isRefresh),
+		)
 		return fmt.Errorf("Token 响应中缺少 userinfo 用户信息")
 	}
 	uid := userInfo.UID
@@ -914,17 +1044,39 @@ func (a *UniportalAuth) Logout(ctx context.Context) error {
 	if err != nil {
 		logger.Warn("构造 Uniportal 注销请求体失败", zap.Error(err))
 	} else if req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, logoutURL, bytes.NewReader(payload)); reqErr != nil {
-		logger.Warn("构造 Uniportal 注销请求失败", zap.Error(reqErr))
+		logger.Warn("构造 Uniportal 注销请求失败", zap.String("logoutUrl", logoutURL), zap.Error(reqErr))
 	} else {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 		req.Header.Set("User-Agent", icsLiteUserAgent())
 		// 注销请求绝不携带 Cookie/ssouuid 头部，凭据仅在 JSON body 中传递
+		start := time.Now()
 		resp, doErr := client.Do(req)
+		latency := time.Since(start)
 		if doErr != nil {
-			logger.Warn("调用 Uniportal 注销接口失败", zap.Error(doErr))
+			logger.Warn("调用 Uniportal 注销接口失败",
+				zap.String("logoutUrl", logoutURL),
+				zap.Duration("latency", latency),
+				zap.Error(doErr),
+			)
 		} else {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-			_ = resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				logger.Warn("Uniportal 注销接口返回非 2xx 响应",
+					zap.String("logoutUrl", logoutURL),
+					zap.Int("status", resp.StatusCode),
+					zap.Duration("latency", latency),
+				)
+			} else {
+				logger.Debug("Uniportal 注销接口调用成功",
+					zap.Int("status", resp.StatusCode),
+					zap.Duration("latency", latency),
+				)
+			}
+			if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)); copyErr != nil {
+				logger.Debug("读取 Uniportal 注销响应体失败", zap.Error(copyErr))
+			}
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				logger.Debug("关闭 Uniportal 注销响应体失败", zap.Error(closeErr))
+			}
 		}
 	}
 
@@ -953,9 +1105,11 @@ func (a *UniportalAuth) clearCredentials() {
 
 // StartAutoRefresher 启动后台自动续期协程
 func (a *UniportalAuth) StartAutoRefresher(ctx context.Context) {
-	go func() {
+	logger.Info("Uniportal 自动续期后台循环已启动", zap.Duration("interval", 60*time.Second))
+	logger.SafeGo("uniportal-auto-refresher", func() {
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
+		defer logger.Info("Uniportal 自动续期后台循环已停止")
 		for {
 			select {
 			case <-ctx.Done():
@@ -966,5 +1120,5 @@ func (a *UniportalAuth) StartAutoRefresher(ctx context.Context) {
 				}
 			}
 		}
-	}()
+	})
 }
